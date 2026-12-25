@@ -1431,5 +1431,19 @@ buildDecor();
 resize();
 requestAnimationFrame(t => { last = t; frame(t); });
 </script>
+<script>
+// visit counter: a random browser ID only, shown on k-the.dev/dashboard
+(() => {
+  if (!/^(www\.)?k-the\.dev$/.test(location.hostname)) return;
+  let v; try { v = localStorage.getItem('xmas:vid'); } catch {}
+  if (!v) { v = Math.random().toString(36).slice(2) + Date.now().toString(36); try { localStorage.setItem('xmas:vid', v); } catch {} }
+  const send = (kind) => navigator.sendBeacon('https://ask-k.ask-k-worker.workers.dev/track', JSON.stringify({ kind, vid: v }));
+  send('visit');
+  let played = false;
+  const play = () => { if (!played) { played = true; send('play'); } };
+  addEventListener('pointerdown', play, true);
+  addEventListener('keydown', play, true);
+})();
+</script>
 </body>
 </html>
