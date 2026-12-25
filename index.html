@@ -1,0 +1,1435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASCII Christmas Tree</title>
+<!--
+  Original code. The idea of turning 3D shading into letters is inspired by
+  JIN2 · ASCII Code Art (@jin_22ee). No code from that repo is used.
+  How it works: every letter cell sends a ray into a 3D scene (tree, ground,
+  gifts). The hit point is lit (key, fill, ambient, rim and bulb light) and its
+  brightness picks a letter from a density ramp. Garland, bulbs, baubles, star
+  and snow are drawn on top with a depth test.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #04060a; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  .ov { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px;
+        background: rgba(4, 6, 10, 0.62); font-family: ui-monospace, Menlo, Consolas, monospace; color: #d8dbe4; z-index: 5; }
+  .ov[hidden] { display: none; }
+  .card { text-align: center; max-width: 420px; }
+  #ui { position: fixed; top: 8px; left: 8px; display: flex; gap: 6px; z-index: 4; }
+  #ui button, #qrClose, #qrCopy { font: 12px ui-monospace, Menlo, Consolas, monospace; color: #aab2c4; background: rgba(10, 14, 22, .7);
+        border: 1px solid rgba(150, 160, 180, .35); border-radius: 6px; padding: 7px 10px; min-height: 32px; cursor: pointer; }
+  #ui button.wake { color: #ffd45a; border-color: #ffb43a; animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow: 0 0 16px rgba(255, 180, 60, .55); } }
+  #qr .card { background: #0b0f18; border: 1px solid rgba(255, 180, 60, .4); border-radius: 12px; padding: 18px; }
+  #qr .h { color: #ffd45a; font-size: 15px; margin-bottom: 12px; }
+  #qrc { display: block; margin: 0 auto; max-width: 100%; height: auto; border-radius: 6px; image-rendering: pixelated; }
+  #qrUrl { margin-top: 10px; font-size: 11px; color: #8a91a3; word-break: break-all; }
+  #qrWarn { margin-top: 8px; font-size: 12px; color: #ff9a7a; }
+  #qr .row { margin-top: 12px; display: flex; gap: 8px; justify-content: center; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui"><button id="snd" title="Sound (N)">&#9834; sound on</button></div>
+<div id="qr" class="ov" hidden>
+  <div class="card">
+    <div class="h">Scan to open the tree</div>
+    <canvas id="qrc" width="10" height="10"></canvas>
+    <div id="qrUrl"></div>
+    <div id="qrWarn"></div>
+    <div class="row"><button id="qrCopy">copy link</button><button id="qrClose">close</button></div>
+  </div>
+</div>
+<script>
+"use strict";
+
+// ================= grid =================
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const MONO = 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace';
+let FONT = 12;
+let PORTRAIT = false, fontAdj = 0, SKY = null, SL_ALT = 5.3, LkCam = [0, 1, 0], HZ_Y = 0, HZ_ROW = 0, pines = new Float32Array(1), MOON = { x: 0, y: 0, r: 1 }, trail = [];
+let solid, W, H, cw, chh, cols, rows, N, zb, och, oR, oG, oB, oGl, bg, textRow, glowCv, gctx, DPR = 1;
+let cx = 0, cy = 0, F = 1;
+
+// ================= scene constants =================
+const DIST = 6.2, PITCH = -0.03, CYW = 1.4;
+const cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+const Y0 = 0.22, HT = 3.0, TIERS = 6, RMAX = 1.5, GROUND_R = 1.9;
+
+let PX = 0, PY = 0, PD = 0;
+function project(x, y, z) { // x,y,z already rotated with the tree
+  const yy = y - CYW, y2 = yy * cp + z * sp, z2 = -yy * sp + z * cp;
+  const d = z2 + DIST, f = F / d;
+  PX = cx + x * f; PY = cy - y2 * f; PD = d;
+}
+
+// ================= lighting presets (directions in camera space: +x right, +y up, -z toward viewer) =================
+const PRESETS = [
+  { name: 'Full moon', key: [-0.8, 0.45, 0.15], keyC: [0.88, 0.94, 1.0], keyI: 1.45,
+    fill: [0.6, 0.25, -1], fillC: [0.38, 0.48, 0.8], fillI: 0.6, amb: [0.09, 0.11, 0.17],
+    rimC: [0.75, 0.88, 1.0], rimI: 1.4, glow: 1.4, exp: 1.5, drift: 0.12 },
+  { name: 'Warm night', key: [-0.6, 0.6, -0.5], keyC: [1.0, 0.85, 0.65], keyI: 1.8,
+    fill: [0.8, 0.15, -0.4], fillC: [0.3, 0.45, 0.95], fillI: 0.3, amb: [0.06, 0.08, 0.12],
+    rimC: [0.45, 0.6, 1.0], rimI: 0.75, glow: 1.1, exp: 1.5 },
+  { name: 'Cozy (lit by bulbs)', key: [-0.3, 0.8, -0.5], keyC: [1, 0.8, 0.6], keyI: 0.16,
+    fill: [0.8, 0.2, -0.4], fillC: [0.3, 0.4, 0.8], fillI: 0.06, amb: [0.02, 0.025, 0.04],
+    rimC: [1, 0.7, 0.4], rimI: 0.15, glow: 2.6, exp: 1.9 },
+  { name: 'Moonlight', key: [0.6, 0.7, 0.55], keyC: [0.65, 0.78, 1.0], keyI: 1.0,
+    fill: [-0.7, 0.1, -0.6], fillC: [0.25, 0.3, 0.55], fillI: 0.3, amb: [0.03, 0.04, 0.08],
+    rimC: [0.7, 0.85, 1.0], rimI: 1.3, glow: 0.8, exp: 1.7 },
+  { name: 'Spotlight', key: [0.0, 0.92, -0.4], keyC: [1, 1, 0.95], keyI: 1.7,
+    fill: [0, 0, -1], fillC: [1, 1, 1], fillI: 0.0, amb: [0.008, 0.01, 0.015],
+    rimC: [1, 1, 1], rimI: 0.2, glow: 0.7, exp: 1.5 },
+  { name: 'Sunset', key: [-0.85, 0.25, -0.45], keyC: [1.0, 0.55, 0.3], keyI: 1.4,
+    fill: [0.8, 0.4, 0.2], fillC: [0.45, 0.3, 0.8], fillI: 0.45, amb: [0.04, 0.03, 0.06],
+    rimC: [1.0, 0.6, 0.8], rimI: 0.7, glow: 0.9, exp: 1.6 },
+];
+let presetIdx = 0, mouseLight = false, mouseIn = false, mX = 0, mY = 0;
+
+const norm = v => { const m = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / m, v[1] / m, v[2] / m]; };
+// camera space -> tree-local space (undo pitch, then undo tree spin)
+function camToLocal(v, ca, sa) {
+  const wx = v[0], wy = v[1] * cp - v[2] * sp, wz = v[1] * sp + v[2] * cp;
+  return [wx * ca - wz * sa, wy, wx * sa + wz * ca];
+}
+
+// ================= helpers =================
+const fract = x => x - Math.floor(x);
+const hash = (a, b) => fract(Math.sin(a * 127.1 + b * 311.7) * 43758.5453);
+const clamp01 = x => x < 0 ? 0 : x > 1 ? 1 : x;
+const bounce = x => { const n = 7.5625, d = 2.75; if (x < 1 / d) return n * x * x; if (x < 2 / d) return n * (x -= 1.5 / d) * x + 0.75; if (x < 2.5 / d) return n * (x -= 2.25 / d) * x + 0.9375; return n * (x -= 2.625 / d) * x + 0.984375; };
+const easeBack = a => { const s = 1.9; a -= 1; return a * a * ((s + 1) * a + s) + 1; };
+const cc = s => s.charCodeAt(0);
+const ramp = s => Array.from(s, cc);
+const R_TREE = ramp('.,:;-=+xoXS$8#@');
+const R_SNOW = ramp('.,,:;-~~=+');
+const SN_A = ramp(".,'`."), SN_B = ramp(".,:;'`"), SN_C = ramp(":;.-+*'"), SN_D = ramp('*+:;.=*');
+const R_SNOW_F = ramp("..,,'`:;-~");
+const R_BOX = ramp('.:-=+xX$#8@');
+const R_BALL = ramp(':o%&&@@#');
+const T_DARK = ramp("..:'`-"), T_LOW = ramp('v^~x*:-'), T_MID = ramp('vx&%*Wo^'), T_HIGH = ramp('#W&%@0x');
+const B_LOW = ramp('-=+'), B_MID = ramp('X%=+'), B_HIGH = ramp('#@%X');
+const R_STAR = ramp('.:+*#%@');
+const CH = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const pick = (r, l) => r[Math.min(r.length - 1, Math.max(0, (l * r.length) | 0))];
+
+// ================= tree shape =================
+function treeR(y, th) {
+  const u = (y - Y0) / (HT - Y0);
+  const k = u * TIERS, ti = Math.floor(k), f = k - ti;
+  const base = RMAX * (1 - u);
+  const flare = 0.6 + 0.4 * Math.pow(1 - f, 1.5);
+  const bump = 0.12 * Math.sin(th * 8 + ti * 2.1 + SWAY * Math.sin(y * 2.3)) * (1 - f * 0.5)
+             + 0.05 * Math.sin(th * 19 - y * 13 + ti + SWAY * 0.7);
+  return base * flare * (1 + bump) + 0.01;
+}
+// how far out a point sits on its branch clump (0 = deep gap, 1 = tip) -> fake occlusion
+function clumpAt(y, th) {
+  const u = (y - Y0) / (HT - Y0), ti = Math.floor(u * TIERS), f = u * TIERS - ti;
+  const c = Math.sin(th * 8 + ti * 2.1 + SWAY * Math.sin(y * 2.3));
+  return clamp01(0.5 + 0.5 * c) * (1 - 0.6 * f) + 0.12 * f;
+}
+let SWAY = 0, GROW = 99, GROWING = false;
+// tree distance with the flat growth cut
+function sdfG(x, y, z) { const d = sdf(x, y, z); return GROWING ? Math.max(d, y - GROW) : d; }
+// soft shadow: march from p toward the light, darken when we pass close to branches
+function shadowTo(px, py, pz, lx, ly, lz) {
+  let res = 1, t = 0.05;
+  for (let i = 0; i < 24; i++) {
+    const x = px + lx * t, y = py + ly * t, z = pz + lz * t;
+    if (y > HT + 0.1 || t > 4) break;
+    const rr = Math.hypot(x, z);
+    if (rr > RMAX * 1.25 && (x * lx + z * lz) > 0) break;
+    const h = sdfG(x, y, z);
+    if (h < 0.002) return 0;
+    res = Math.min(res, 7 * h / t);
+    t += Math.max(h, 0.035);
+  }
+  return clamp01(res);
+}
+function sdf(x, y, z) {
+  const r = Math.hypot(x, z);
+  if (y < Y0) return r - 0.17;            // trunk
+  if (y > HT) return Math.max(y - HT, r);
+  return (r - treeR(y, Math.atan2(z, x))) * 0.6;
+}
+
+// ================= decorations (tree-local positions) =================
+let bulbs, baubles, garland;
+const BULB_COLS = [[1, 0.78, 0.42], [1, 0.78, 0.42], [1, 0.78, 0.42], [1, 0.58, 0.15], [1, 0.2, 0.15], [0.3, 1, 0.4], [0.35, 0.6, 1], [1, 0.4, 0.8]];
+const BALL_COLS = [[0.8, 0.05, 0.06], [0.95, 0.65, 0.15], [0.78, 0.8, 0.88], [0.12, 0.28, 0.85], [0.8, 0.05, 0.06], [0.55, 0.12, 0.65]];
+const GIFTS = [
+  // world positions: gifts stay still while the tree spins
+  { x: -0.55, z: 1.3, w: 0.42, h: 0.36, d: 0.4, c: [0.1, 0.55, 0.3], rb: [0.95, 0.2, 0.2] },
+  { x: 1.05, z: 1.0, w: 0.36, h: 0.46, d: 0.36, c: [0.95, 0.7, 0.15], rb: [0.85, 0.1, 0.1] },
+  { x: -1.65, z: -0.25, w: 0.46, h: 0.42, d: 0.4, c: [0.12, 0.3, 0.95], rb: [0.98, 0.8, 0.3] },
+  { x: 0.15, z: -1.35, w: 0.56, h: 0.34, d: 0.36, c: [0.9, 0.12, 0.1], rb: [0.98, 0.8, 0.3] },
+  { x: 1.5, z: -0.7, w: 0.46, h: 0.4, d: 0.4, c: [0.9, 0.12, 0.1], rb: [0.95, 0.95, 0.95] },
+];
+
+function onSurface(y, th, out) {
+  const r = treeR(y, th) + out;
+  return [r * Math.cos(th), y, r * Math.sin(th)];
+}
+function buildDecor() {
+  const rnd = Math.random;
+  // bulbs: scattered on branch tips
+  bulbs = [];
+  for (let i = 0; i < 150; i++) {
+    let y, f;
+    do { y = Y0 + 0.08 + rnd() * (HT - Y0 - 0.2); f = fract((y - Y0) / (HT - Y0) * TIERS); } while (f > 0.55 && rnd() < 0.8);
+    const th = rnd() * Math.PI * 2;
+    const [x, , z] = onSurface(y, th, 0.025);
+    bulbs.push({ x, y, z, th, c: BULB_COLS[(rnd() * BULB_COLS.length) | 0], ph: rnd() * 100, on: 3.0 + rnd() * 1.2, b: 0 });
+  }
+  bulbs.sort((a, b) => (a.y * 20 + a.th) - (b.y * 20 + b.th));
+  bulbs.forEach((b, i) => { b.idx = i; b.on = 8.3 + (i / bulbs.length) * 2.2; });
+  // baubles: 3D spheres hanging at tier edges
+  baubles = [];
+  for (let i = 0; i < 40; i++) {
+    let y, f;
+    do { y = Y0 + 0.12 + rnd() * (HT - Y0 - 0.5); f = fract((y - Y0) / (HT - Y0) * TIERS); } while (f > 0.35);
+    const th = rnd() * Math.PI * 2, rad = 0.075 + rnd() * 0.055 * (1 - (y - Y0) / HT);
+    const [x, , z] = onSurface(y, th, rad * 0.55);
+    baubles.push({ x, y: y - 0.02, z, r: rad, c: BALL_COLS[i % BALL_COLS.length], on: 7.8 + rnd() * 2.0 });
+  }
+  // garland: gold tinsel loops draped around the tree
+  garland = [];
+  const TURNS = 3.4, yA = Y0 + 0.2, yB = HT - 0.4, NP = 2600;
+  for (let i = 0; i < NP; i++) {
+    const t = i / NP, th = t * TURNS * Math.PI * 2;
+    const sag = 0.09 * Math.pow(Math.sin(th * 2.5), 2);
+    const y = yA + (yB - yA) * t - sag - (i % 2) * 0.045;
+    const [x, , z] = onSurface(y, th, 0.03);
+    garland.push({ x, y, z, nx: Math.cos(th), nz: Math.sin(th), t, ph: rnd() * 50 });
+  }
+}
+
+// ================= sky + snow =================
+let stars = [];
+const FL = 950;
+const flake = { x: new Float32Array(FL), y: new Float32Array(FL), z: new Float32Array(FL), s: new Float32Array(FL), p: new Float32Array(FL) };
+function resetFlake(i, anyY) {
+  flake.x[i] = (Math.random() - 0.5) * 12;
+  flake.z[i] = -4.5 + Math.random() * 14;
+  flake.y[i] = anyY ? -0.1 + Math.random() * 6 : 5.8;
+  flake.s[i] = 0.18 + Math.random() * 0.35;
+  flake.p[i] = Math.random() * 100;
+}
+for (let i = 0; i < FL; i++) resetFlake(i, true);
+
+// ================= layout =================
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1); DPR = dpr;
+  W = innerWidth; H = innerHeight;
+  PORTRAIT = W / H < 1 || W < 900;
+  FONT = Math.max(6, Math.min(24, (PORTRAIT ? Math.max(6.5, Math.min(13, Math.round(W / 60 * 2) / 2)) : 12) + fontAdj));
+  cv.width = W * dpr; cv.height = H * dpr;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';   // match the visible area exactly (iPhone 100vh includes the hidden toolbar space)
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = `bold ${FONT}px ${MONO}`;
+  ctx.textBaseline = 'top';
+  cw = ctx.measureText('M').width; chh = Math.round(FONT * 1.12);
+  cols = Math.floor(W / cw); rows = Math.floor(H / chh); N = cols * rows;
+  zb = new Float32Array(N); och = new Uint8Array(N); oGl = new Uint8Array(N); solid = new Uint8Array(N);
+  oR = new Float32Array(N); oG = new Float32Array(N); oB = new Float32Array(N);
+  textRow = rows - (PORTRAIT ? 3 : 4);
+
+  // fit the scene: measure with unit scale, then solve
+  cx = 0; cy = 0; F = DIST;
+  project(0, HT + 0.7, 0); const yTop = PY;
+  project(0, 0, -1.55); const yBot = PY;
+  if (PORTRAIT) {
+    // phone / tablet: moon top-left, greeting under it, tree as big as the width allows and sitting low
+    const lines = TO_NAME ? 3 : 2;
+    const lineH = Math.min(W * 0.92 / 9 * 1.1, H * 0.085);
+    const top = chh * 1.5 + lines * lineH + chh * (FROM_NAME ? 2.5 : 1.5);
+    const bot = (textRow - 0.5) * chh;
+    project(0, HT + 0.42, 0); const pTop = PY;                // star only (its rays may run behind the words)
+    project(0, 0, -1.25); const pBot = PY;                    // front gifts may touch the bottom edge
+    const s = Math.min((bot - top) / (pBot - pTop), W * 0.99 / (2 * 1.7));
+    F = DIST * s; cx = W / 2; cy = bot - s * pBot;
+  } else {
+    const top = chh * 1.0, bot = (textRow - 1.0) * chh;
+    const s = Math.min((bot - top) / (yBot - yTop), W * 0.92 / (2 * 2.1));
+    F = DIST * s; cx = W / 2; cy = top - s * yTop + ((bot - top) - s * (yBot - yTop)) / 2;
+  }
+
+  // horizon + far treeline
+  project(0, 0, 40); HZ_Y = PY; HZ_ROW = Math.floor(PY / chh);
+  pines = new Float32Array(cols);
+  for (let c = 0; c < cols;) {
+    const edge = Math.abs(c / cols - 0.5) * 2;
+    const h = 1.2 + Math.random() * (2 + 4 * edge);
+    const w = h * 1.1 + 1, mid = c + w / 2;
+    for (let k = Math.floor(c); k < c + w && k < cols; k++) pines[k] = Math.max(pines[k], h * (1 - Math.abs(k + 0.5 - mid) / (w / 2)));
+    c += 1 + Math.random() * w * 0.9;
+  }
+  if (!PORTRAIT) MOON = { x: W * 0.18, y: Math.max(chh * 7, HZ_Y * 0.28), r: Math.min(W, H) * 0.075 };
+  else {                                   // phone / tablet: moon in the empty sky right of the tree top
+    project(0, HT + 0.4, 0); const st = PY, mr = Math.min(W, H) * 0.085;
+    MOON = { x: W * 0.83, y: st + (HZ_Y - st) * 0.3, r: mr };
+  }
+
+  // background: night-blue sky gradient, Milky Way band, moon halo
+  bg = document.createElement('canvas'); bg.width = W * dpr; bg.height = H * dpr;
+  const b = bg.getContext('2d'); b.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const sky = b.createLinearGradient(0, 0, 0, HZ_Y);
+  sky.addColorStop(0, '#02040b'); sky.addColorStop(0.6, '#08122a'); sky.addColorStop(1, '#1a2c50');
+  b.fillStyle = sky; b.fillRect(0, 0, W, HZ_Y);
+  const gnd = b.createLinearGradient(0, HZ_Y, 0, H);
+  gnd.addColorStop(0, '#16233d'); gnd.addColorStop(1, '#05080f');
+  b.fillStyle = gnd; b.fillRect(0, HZ_Y, W, H - HZ_Y);
+  // Milky Way: soft wide band + dust of tiny dots
+  const mwA = [W * 0.62, -20], mwB = [W * 0.42, HZ_Y];
+  b.lineCap = 'round';
+  for (const [lw, a] of [[W * 0.22, 0.025], [W * 0.12, 0.03], [W * 0.05, 0.035]]) {
+    b.strokeStyle = `rgba(120,140,200,${a})`; b.lineWidth = lw;
+    b.beginPath(); b.moveTo(mwA[0], mwA[1]); b.lineTo(mwB[0], mwB[1]); b.stroke();
+  }
+  for (let k = 0; k < 2600; k++) {
+    const t = Math.random(), off = (Math.random() + Math.random() + Math.random() - 1.5) * W * 0.09;
+    const x = mwA[0] + (mwB[0] - mwA[0]) * t + off, y = mwA[1] + (mwB[1] - mwA[1]) * t + off * 0.3;
+    b.fillStyle = `rgba(200,210,255,${0.15 + Math.random() * 0.45})`; b.fillRect(x, y, 1, 1);
+  }
+  const halo = b.createRadialGradient(MOON.x, MOON.y, MOON.r * 0.8, MOON.x, MOON.y, MOON.r * 5);
+  halo.addColorStop(0, 'rgba(190,210,255,0.28)'); halo.addColorStop(1, 'rgba(190,210,255,0)');
+  b.fillStyle = halo; b.fillRect(0, 0, W, HZ_Y);
+  const mist = b.createLinearGradient(0, HZ_Y - chh * 4, 0, HZ_Y + chh * 2);
+  mist.addColorStop(0, 'rgba(90,120,170,0)'); mist.addColorStop(0.7, 'rgba(90,120,170,0.18)'); mist.addColorStop(1, 'rgba(90,120,170,0)');
+  b.fillStyle = mist; b.fillRect(0, HZ_Y - chh * 4, W, chh * 6);
+
+  glowCv = document.createElement('canvas'); glowCv.width = Math.ceil(W / 2); glowCv.height = Math.ceil(H / 2);
+  gctx = glowCv.getContext('2d'); gctx.setTransform(0.5, 0, 0, 0.5, 0, 0);
+  gctx.font = `bold ${FONT}px ${MONO}`; gctx.textBaseline = 'top';
+
+  buildSkyText();
+
+  stars = Array.from({ length: Math.floor(cols * rows / 28) }, () => ({
+    c: (Math.random() * cols) | 0, r: (Math.random() * Math.max(1, HZ_ROW - 3)) | 0, p: Math.random() * 100, s: 0.5 + Math.random() * 2,
+  }));
+}
+
+// ================= state =================
+let T = 0, last = performance.now(), paused = false, showSnow = true, started = true;
+let angle = 0.4, vel = 0.3, dragging = false, lastX = 0;
+let bulbMode = 0; // 0 auto, 1 chase, 2 twinkle, 3 breathe, 4 steady
+const BULB_NAMES = ['auto', 'chase', 'twinkle', 'breathe', 'steady'];
+const AUTO = 0.3;
+let fps = 60, fpsAcc = 0, fpsN = 0;
+
+// per-frame light state (tree-local)
+let Lk, Lf, Vl, P;
+
+function bulbBrightness(b) {
+  if (T < b.on) return 0;
+  const fade = Math.min(1, (T - b.on) * 3);
+  const mode = bulbMode === 0 ? 1 + (Math.floor(T / 8) % 3) : bulbMode;
+  let v;
+  if (mode === 1) v = 0.25 + 0.75 * Math.pow(0.5 + 0.5 * Math.sin(T * 3.2 - b.idx * 0.25), 3);
+  else if (mode === 2) v = hash(b.ph, Math.floor(T * 5 + b.ph)) > 0.35 ? 1 : 0.2;
+  else if (mode === 3) v = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(T * 1.8));
+  else v = 1;
+  return v * fade;
+}
+
+// shading in tree-local space. returns tone-mapped rgb in SR,SG,SB
+let SR, SG, SB, shadeNoBulbs = false, bulbBins = [];
+const BIN = 0.45;
+function shade(px, py, pz, nx, ny, nz, ar, ag, ab, ao, emisScale, sh = 1, gloss = 0) {
+  const ndl = nx * Lk[0] + ny * Lk[1] + nz * Lk[2];
+  const kd = Math.max(0, ndl * 0.85 + 0.15) * P.keyI * (0.12 + 0.88 * sh) * (ndl > -0.15 ? 1 : 0);
+  const fd = Math.max(0, nx * Lf[0] + ny * Lf[1] + nz * Lf[2]) * P.fillI;
+  const hemi = 0.55 + 0.45 * ny;
+  let lr = P.keyC[0] * kd + P.fillC[0] * fd + P.amb[0] * hemi * 2;
+  let lg = P.keyC[1] * kd + P.fillC[1] * fd + P.amb[1] * hemi * 2;
+  let lb = P.keyC[2] * kd + P.fillC[2] * fd + P.amb[2] * hemi * 2;
+  const facing = Math.max(0, nx * Vl[0] + ny * Vl[1] + nz * Vl[2]);
+  const rim = Math.pow(1 - facing, 3) * P.rimI;
+  let spec = 0;
+  if (gloss && sh > 0) {
+    const hx = Lk[0] + Vl[0], hy = Lk[1] + Vl[1], hz = Lk[2] + Vl[2], hm = Math.hypot(hx, hy, hz) || 1;
+    spec = Math.pow(Math.max(0, (nx * hx + ny * hy + nz * hz) / hm), 18) * gloss * sh * P.keyI;
+  }
+  // light from nearby bulbs
+  let er = 0, eg = 0, eb = 0;
+  const gI = P.glow;
+  const list = shadeNoBulbs ? [] : (bulbBins[Math.floor(py / BIN)] || []);
+  for (let j = 0; j < list.length; j++) {
+    const b = list[j]; if (b.b <= 0) continue;
+    const dx = px - b.x, dy = py - b.y, dz = pz - b.z, d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > 0.07) continue;
+    const w = b.b * gI * 0.7 * (1 - d2 / 0.07) / (1 + d2 * 260);
+    er += b.c[0] * w; eg += b.c[1] * w; eb += b.c[2] * w;
+  }
+  lr += er * 1.4; lg += eg * 1.4; lb += eb * 1.4;
+  const am = Math.max(ar, ag, ab) || 1, tr = 0.3 + 0.7 * ar / am, tg = 0.3 + 0.7 * ag / am, tb = 0.3 + 0.7 * ab / am;
+  const r = ar * lr * ao + P.rimC[0] * rim * 0.35 * ao * tr + er * 0.12 * emisScale + spec * P.keyC[0] * 0.5;
+  const g = ag * lg * ao + P.rimC[1] * rim * 0.35 * ao * tg + eg * 0.12 * emisScale + spec * P.keyC[1] * 0.6;
+  const b2 = ab * lb * ao + P.rimC[2] * rim * 0.35 * ao * tb + eb * 0.12 * emisScale + spec * P.keyC[2] * 0.4;
+  const e = P.exp;
+  SR = 1 - Math.exp(-r * e); SG = 1 - Math.exp(-g * e); SB = 1 - Math.exp(-b2 * e);
+}
+
+function put(i, d, ch, r, g, b, glow) {
+  if (d >= zb[i]) return;
+  zb[i] = d; och[i] = ch; oR[i] = r; oG[i] = g; oB[i] = b; oGl[i] = glow === 2 ? 2 : glow ? 1 : 0;
+}
+function putXY(px, py, d, ch, r, g, b, glow) {
+  if (px < 0 || py < 0) return;
+  const c = (px / cw) | 0, rr = (py / chh) | 0;
+  if (c >= cols || rr >= rows) return;
+  put(rr * cols + c, d, ch, r, g, b, glow);
+}
+
+// ================= frame =================
+function frame(now) {
+  let dt = Math.min(0.05, (now - last) / 1000); last = now;
+  fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
+  if (paused || !started) dt = 0;
+  T += dt;
+  timeline(T - dt, T);
+  if (!dragging) { vel += (AUTO - vel) * Math.min(1, dt * 1.5); angle += vel * dt; }
+  const ca = Math.cos(angle), sa = Math.sin(angle);
+
+  // lights for this frame
+  P = PRESETS[presetIdx];
+  SWAY = Math.sin(T * 1.1) * 0.35;
+  const drift = Math.sin(T * 0.22) * (P.drift ?? 0.45);   // the key light slowly swings so shadows move
+  let keyCam = [P.key[0] * Math.cos(drift) - P.key[2] * Math.sin(drift), P.key[1], P.key[0] * Math.sin(drift) + P.key[2] * Math.cos(drift)];
+  if (PORTRAIT) keyCam = [-keyCam[0], keyCam[1], keyCam[2]];   // moon sits on the right on phones
+  if (mouseLight && mouseIn) keyCam = [(mX - cx) / (W * 0.35), -(mY - cy) / (H * 0.35), -0.7];
+  const keyN = norm(keyCam); LkCam = keyN;
+  Lk = camToLocal(keyN, ca, sa);
+  Lf = camToLocal(norm(P.fill), ca, sa);
+  Vl = camToLocal([0, 0, -1], ca, sa);
+  bulbBins = [];
+  for (const b of bulbs) {
+    b.b = bulbBrightness(b);
+    if (b.b <= 0) continue;
+    const k = Math.floor(b.y / BIN);
+    for (let q = k - 1; q <= k + 1; q++) (bulbBins[q] || (bulbBins[q] = [])).push(b);
+  }
+
+  zb.fill(1e9); och.fill(0); solid.fill(0);
+  const grow = Math.min(HT + 0.3, (T - 0.3) / 4.7 * (HT + 0.1));   // tree grows from the ground up (0.3s-5s)
+  const growing = grow < HT;
+  GROW = grow; GROWING = growing;
+  const sceneFade = Math.min(1, T / 0.8);
+
+  // ---- ray cast every cell ----
+  const Oy = DIST * sp + CYW, Oxl = DIST * cp * sa, Ozl = -DIST * cp * ca;
+  const RB = RMAX * 1.15;
+  const ow = [Oxl, Oy, Ozl], dv = [0, 0, 0];
+  GIFTS.forEach((G, g) => { const a = (T - (10 + g * 0.55)) / 0.7; G.yo = a < 0 ? 99 : 3.5 * (1 - bounce(Math.min(1, a))); });
+  let gwx = 0, gwz = 0;
+  for (let r = 0; r < textRow; r++) {
+    const v = -((r + 0.5) * chh - cy) / F;
+    const Dy = v * cp - sp, Dzc = v * sp + cp;
+    for (let c = 0; c < cols; c++) {
+      const u = ((c + 0.5) * cw - cx) / F;
+      const Dx = u * ca - Dzc * sa, Dz = u * sa + Dzc * ca;
+      const i = r * cols + c;
+      let best = 1e9, mat = 0, hx = 0, hy = 0, hz = 0, nx = 0, ny = 0, nz = 0, gi = -1, edge = 0;
+
+      // tree (ray march inside bounding cylinder)
+      const a = Dx * Dx + Dz * Dz, bq = 2 * (Oxl * Dx + Ozl * Dz), cq = Oxl * Oxl + Ozl * Ozl - RB * RB;
+      const disc = bq * bq - 4 * a * cq;
+      if (disc > 0) {
+        const sq = Math.sqrt(disc);
+        let t0 = (-bq - sq) / (2 * a), t1 = (-bq + sq) / (2 * a);
+        if (Dy !== 0) {
+          const ya = (0 - Oy) / Dy, yb = (HT + 0.05 - Oy) / Dy;
+          t0 = Math.max(t0, Math.min(ya, yb)); t1 = Math.min(t1, Math.max(ya, yb));
+        }
+        if (t0 < t1) {
+          let t = t0, prev = t0, hit = false;
+          for (let s = 0; s < 90 && t < t1; s++) {
+            const py = Oy + Dy * t;
+            const d = growing ? Math.max(sdf(Oxl + Dx * t, py, Ozl + Dz * t), py - grow) : sdf(Oxl + Dx * t, py, Ozl + Dz * t);
+            if (d < 0.002) {
+              if (d < -0.004) { // went inside: bisect back to the surface
+                let lo = prev, hi = t;
+                for (let k = 0; k < 6; k++) { const m = (lo + hi) / 2; const my = Oy + Dy * m; const dm = growing ? Math.max(sdf(Oxl + Dx * m, my, Ozl + Dz * m), my - grow) : sdf(Oxl + Dx * m, my, Ozl + Dz * m); if (dm > 0) lo = m; else hi = m; }
+                t = hi;
+              }
+              hit = true; break;
+            }
+            prev = t; t += Math.max(d, 0.004);
+          }
+          if (hit) {
+            const yh = Oy + Dy * t;
+            if (yh > 0) { best = t; mat = 1; hx = Oxl + Dx * t; hy = yh; hz = Ozl + Dz * t; }
+          }
+        }
+      }
+      // ground (snow disc)
+      if (Dy < 0) {
+        const t = -Oy / Dy;
+        if (t < best) {
+          const gx = Oxl + Dx * t, gz = Ozl + Dz * t, gr = Math.hypot(gx, gz);
+          if (gr < 40) { best = t; mat = 2; hx = gx; hy = 0; hz = gz; }
+        }
+      }
+      // gifts (ray-box)
+      dv[0] = Dx; dv[1] = Dy; dv[2] = Dz; // tree-local ray: gifts spin with the tree
+      for (let g = 0; g < GIFTS.length; g++) {
+        const G = GIFTS[g];
+        if (G.yo > 50) continue;
+        let tmin = -1e9, tmax = 1e9, ax = -1, sg = 0, miss = false;
+        for (let k = 0; k < 3; k++) {
+          const lo = k === 0 ? G.x - G.w / 2 : k === 1 ? G.yo : G.z - G.d / 2;
+          const hi = k === 0 ? G.x + G.w / 2 : k === 1 ? G.h + G.yo : G.z + G.d / 2;
+          if (Math.abs(dv[k]) < 1e-9) { if (ow[k] < lo || ow[k] > hi) { miss = true; break; } continue; }
+          let ta = (lo - ow[k]) / dv[k], tb = (hi - ow[k]) / dv[k], s = -1;
+          if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; s = 1; }
+          if (ta > tmin) { tmin = ta; ax = k; sg = s; }
+          if (tb < tmax) tmax = tb;
+        }
+        if (!miss && tmin < tmax && tmin > 0 && tmin < best) {
+          best = tmin; mat = 3; gi = g;
+          hx = Oxl + Dx * tmin; hy = Oy + Dy * tmin; hz = Ozl + Dz * tmin; gwx = hx; gwz = hz;
+          nx = ax === 0 ? sg : 0; ny = ax === 1 ? sg : 0; nz = ax === 2 ? sg : 0;
+        }
+      }
+
+      if (!mat) continue;
+      if (mat !== 2) solid[i] = 1;                                     // tree / gift cell: gets a solid dark body on phones
+
+      if (mat === 1) { // ---- tree ----
+        const e = 0.01;
+        nx = sdf(hx + e, hy, hz) - sdf(hx - e, hy, hz);
+        ny = sdf(hx, hy + e, hz) - sdf(hx, hy - e, hz);
+        nz = sdf(hx, hy, hz + e) - sdf(hx, hy, hz - e);
+        const m = Math.hypot(nx, ny, nz) || 1; nx /= m; ny /= m; nz /= m;
+        if (growing && hy > grow - 0.006) { nx = 0; ny = 1; nz = 0; }   // flat cut on top while growing
+        const th = Math.atan2(hz, hx);
+        const n1 = hash(Math.floor(th * 18 + hy * 3), Math.floor(hy * 26));
+        const n2 = hash(Math.floor(th * 40), Math.floor(hy * 55));
+        let ar, ag, ab, ao;
+        if (hy < Y0) { ar = 0.25; ag = 0.13; ab = 0.06; ao = 0.5; } // trunk
+        else {
+          const f = fract((hy - Y0) / (HT - Y0) * TIERS);
+          const tone = 0.7 + 0.6 * n1;
+          ar = 0.04 * tone; ag = 0.6 * tone; ab = 0.13 * tone;
+          if (n2 > 0.86) { ar += 0.08; ag += 0.1; }                      // lighter needle tips
+          const cl = clumpAt(hy, th);
+          ao = (1 - 0.5 * f * f) * (ny < -0.25 ? 0.5 : 1) * (0.5 + 0.5 * cl);   // gaps between clumps and under each tier are dark
+          const snowAmt = clamp01((ny - 0.38) * 2.0) * (n2 > 0.66 ? 0.8 : 0) * (0.4 + 0.6 * cl);   // snow only rests on top surfaces
+          ar += (0.82 - ar) * snowAmt; ag += (0.88 - ag) * snowAmt; ab += (1.0 - ab) * snowAmt;
+        }
+        const sh = shadowTo(hx + nx * 0.02, hy + ny * 0.02, hz + nz * 0.02, Lk[0], Lk[1], Lk[2]);
+        shade(hx, hy, hz, nx, ny, nz, ar, ag, ab, ao, 1, sh, 0.12);
+        { const l0 = 0.3 * SR + 0.59 * SG + 0.11 * SB, k = 1.45;   // richer colour
+          SR = clamp01(l0 + (SR - l0) * k); SG = clamp01(l0 + (SG - l0) * k); SB = clamp01(l0 + (SB - l0) * k); }
+        const lum = 0.3 * SR + 0.59 * SG + 0.11 * SB;
+        const lv = clamp01(Math.pow(lum, 0.85) * 1.35 + (n1 - 0.5) * 0.15);
+        const set = lv < 0.16 ? T_DARK : lv < 0.38 ? T_LOW : lv < 0.62 ? T_MID : T_HIGH;
+        const wb = growing ? clamp01(1 - (grow - hy) / 0.16) : 0;          // white-hot growing edge
+        if (wb > 0.05) {
+          const k = wb * wb;
+          put(i, best, wb > 0.55 ? (n2 > 0.5 ? cc('#') : cc('=')) : set[(n2 * set.length) | 0],
+              SR + (0.95 - SR) * k, SG + (1 - SG) * k, SB + (0.95 - SB) * k, wb > 0.55);
+        } else put(i, best, set[(n2 * set.length) | 0], SR, SG, SB, lum > 0.42 ? 2 : 0);
+      } else if (mat === 2) { // ---- snow ground ----
+        const gr = Math.hypot(hx, hz);
+        const wx = hx * ca + hz * sa, wz = -hx * sa + hz * ca;   // world coords: floor does not spin
+        const far = clamp01((best - 3) / 28);                      // distance haze toward the horizon
+        const sn = hash(Math.floor(wx * 9), Math.floor(wz * 9));
+        zb[i] = best;
+        if (hash(c * 1.37 + 0.5, r * 2.11) > 0.88 - 0.5 * far) continue;     // dense up close, thinner far away
+        // rolling snow drifts + a soft mound around the trunk (height field -> normal)
+        const mound = 0.2 * Math.exp(-gr * gr / 0.9);
+        const dhx = 0.078 * Math.cos(1.3 * wx + 0.6 * wz) + 0.028 * Math.cos(0.7 * wx - 1.9 * wz + 1.3) + 0.093 * Math.cos(3.1 * wx + 2.3 * wz) - mound * 2 * wx / 0.9;
+        const dhz = 0.036 * Math.cos(1.3 * wx + 0.6 * wz) - 0.076 * Math.cos(0.7 * wx - 1.9 * wz + 1.3) + 0.069 * Math.cos(3.1 * wx + 2.3 * wz) - mound * 2 * wz / 0.9;
+        const flat = Math.pow(1 - far, 2.5);                                  // drifts flatten into the distance (no stripes)
+        const wnx = -dhx * flat, wnz = -dhz * flat;                                         // world normal (y = 1), back to tree space for lighting
+        const snx = wnx * ca - wnz * sa, snz = wnx * sa + wnz * ca;
+        const fsh = gr < 4.5 && Lk[1] > 0.05 ? shadowTo(hx, 0.01, hz, Lk[0], Lk[1], Lk[2]) : 1;
+        shade(hx, 0.02, hz, snx, 1, snz, 0.78, 0.84, 0.96, (0.4 + 0.6 * fsh) * sceneFade * (1 - 0.45 * far), 1, fsh, 0.3);
+        let fr = SR + (0.22 - SR) * far * 0.8, fg = SG + (0.3 - SG) * far * 0.8, fb = SB + (0.48 - SB) * far * 0.8;
+        const glint = sn > 0.975 && hash(sn * 99, Math.floor(T * 3 + sn * 7)) > 0.5 && fsh > 0.5;   // snow glitter in the moonlight
+        const lum = 0.3 * fr + 0.59 * fg + 0.11 * fb;
+        if (glint) put(i, best, hash(sn, 3) > 0.5 ? cc('*') : cc('+'), 0.92, 0.96, 1, true);
+        else {
+          const hv = hash(c * 3.7 + 0.3, r * 1.9 + 0.7), lv = clamp01(lum * 0.95 + (hv - 0.5) * 0.22);
+          const set = lv < 0.22 ? SN_A : lv < 0.42 ? SN_B : lv < 0.62 ? SN_C : SN_D;   // random speckle, no stripes
+          const k = 0.85 + 0.3 * hv;
+          put(i, best, set[(fract(hv * 7.13) * set.length) | 0], fr * k, fg * k, fb * k, false);
+        }
+      } else { // ---- gift ----
+        const G = GIFTS[gi];
+        const lx = gwx - G.x, lz = gwz - G.z;
+        const ribbon = Math.abs(lx) < G.w * 0.08 || Math.abs(lz) < G.d * 0.08;
+        let col = ribbon ? G.rb : G.c;
+        if (ny > 0.9 && hash(Math.floor(lx * 30), Math.floor(lz * 30)) > 0.45) col = [0.85, 0.9, 1.0];   // snow on the lid
+        const gsh = shadowTo(hx + nx * 0.02, hy + ny * 0.02, hz + nz * 0.02, Lk[0], Lk[1], Lk[2]);
+        shade(hx, hy, hz, nx, ny, nz, col[0], col[1], col[2], sceneFade, 0.5, gsh, 0.25);
+        const lum = 0.3 * SR + 0.59 * SG + 0.11 * SB;
+        const nb = hash(Math.floor(lx * 25 + hy * 7), Math.floor(lz * 25 + hy * 31));
+        const lv = clamp01(lum * 1.4), set = lv < 0.3 ? B_LOW : lv < 0.6 ? B_MID : B_HIGH;
+        put(i, best, ribbon ? cc(lum > 0.35 ? '@' : '#') : set[(nb * set.length) | 0], SR, SG, SB, false);
+      }
+    }
+  }
+
+  // ---- garland (tinsel) ----
+  const gShow = (T - 5.3) / 3.0;
+  if (gShow > 0) {
+    for (const p of garland) {
+      if (p.t > gShow || p.y > grow) continue;
+      const rx = p.x * ca + p.z * sa, rz = -p.x * sa + p.z * ca;
+      project(rx, p.y, rz);
+      shadeNoBulbs = true; shade(p.x, p.y, p.z, p.nx, 0.35, p.nz, 1.5, 1.05, 0.3, 1, 0.6); shadeNoBulbs = false;
+      const sparkle = hash(p.ph, Math.floor(T * 7)) > 0.95 || fract(p.t * 5 - T * 0.35) < 0.012;
+      const lum = 0.3 * SR + 0.59 * SG + 0.11 * SB;
+      if (sparkle) putXY(PX, PY, PD - 0.03, cc('*'), 1, 0.95, 0.75, true);
+      else putXY(PX, PY, PD - 0.03, lum > 0.55 ? (hash(p.ph, 1) > 0.5 ? cc('@') : cc('#')) : lum > 0.3 ? (hash(p.ph, 2) > 0.5 ? cc('=') : cc('~')) : cc('-'), SR, SG, SB, false);
+    }
+  }
+
+  // ---- baubles: shaded 3D spheres ----
+  const Lc = keyN, Hh = norm([Lc[0], Lc[1], Lc[2] - 1]);
+  for (const B of baubles) {
+    if (T < B.on || B.y > grow) continue;
+    const pop = easeBack(Math.min(1, (T - B.on) / 0.4));
+    const rx = B.x * ca + B.z * sa, rz = -B.x * sa + B.z * ca;
+    project(rx, B.y, rz);
+    const sx = PX, sy = PY, sd = PD, Rw = B.r * pop, Rp = Rw * F / sd;
+    if (Rp < 1) continue;
+    const c0 = Math.floor((sx - Rp) / cw), c1 = Math.floor((sx + Rp) / cw);
+    const r0 = Math.floor((sy - Rp) / chh), r1 = Math.floor((sy + Rp) / chh);
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+      if (c < 0 || r < 0 || c >= cols || r >= textRow) continue;
+      let dx = ((c + 0.5) * cw - sx) / Rp, dy = -((r + 0.5) * chh - sy) / Rp;
+      let q = dx * dx + dy * dy;
+      if (q > 1) { // tiny bauble: still give it its centre cell
+        if (r === Math.floor(sy / chh) && c === Math.floor(sx / cw)) { dx = 0; dy = 0; q = 0; } else continue;
+      }
+      const nzc = -Math.sqrt(1 - q);
+      const kd = Math.max(0, dx * Lc[0] + dy * Lc[1] + nzc * Lc[2]) * P.keyI;
+      const spec = Math.pow(Math.max(0, dx * Hh[0] + dy * Hh[1] + nzc * Hh[2]), 48) * P.keyI * 1.6;
+      const rim = Math.pow(1 + nzc, 2) * P.rimI * 0.4;
+      const amb = 0.12 + P.glow * 0.25;
+      let rr = B.c[0] * (kd + amb) + spec + P.rimC[0] * rim * B.c[0];
+      let gg = B.c[1] * (kd + amb) + spec + P.rimC[1] * rim * B.c[1];
+      let bb = B.c[2] * (kd + amb) + spec + P.rimC[2] * rim * B.c[2];
+      rr = 1 - Math.exp(-rr * P.exp); gg = 1 - Math.exp(-gg * P.exp); bb = 1 - Math.exp(-bb * P.exp);
+      const lum = 0.3 * rr + 0.59 * gg + 0.11 * bb;
+      put(r * cols + c, sd + nzc * Rw - 0.02, spec > 0.5 ? cc('@') : pick(R_BALL, clamp01(lum * 1.2)), rr, gg, bb, spec > 0.5);
+    }
+  }
+
+  // ---- bulbs ----
+  let litCount = 0;
+  for (const b of bulbs) {
+    if (b.b <= 0 || b.y > grow) continue;
+    litCount++;
+    const rx = b.x * ca + b.z * sa, rz = -b.x * sa + b.z * ca;
+    project(rx, b.y, rz);
+    const v = b.b;
+    const chr = v > 0.75 ? cc('@') : v > 0.5 ? cc('0') : v > 0.3 ? cc('o') : cc('.');
+    const k = 0.35 + 0.65 * v;
+    putXY(PX, PY, PD - 0.05, chr, Math.min(1, b.c[0] * k + 0.15 * v), Math.min(1, b.c[1] * k + 0.15 * v), Math.min(1, b.c[2] * k + 0.1 * v), v > 0.45);
+  }
+
+  // ---- star (faces the camera) ----
+  const TS = 4.8, TL = 12.2;
+  const sLit = clamp01((T - TL) / 0.35), flash = T > TL ? Math.exp(-(T - TL) * 2.5) : 0;
+  if (T > TS) {
+    project(0, HT + 0.2, 0);
+    const sx = PX, sy = PY;
+    const pop = easeBack(Math.min(1, (T - TS) / 0.7));
+    const Rs = 0.27 * F / PD * pop * (1 + 0.05 * Math.sin(T * 3) * sLit + 0.35 * flash);
+    const spin = Math.sin(T * 0.7) * 0.25;
+    const c0 = Math.floor((sx - Rs * 2.6) / cw), c1 = Math.ceil((sx + Rs * 2.6) / cw);
+    const r0 = Math.floor((sy - Rs * 2.6) / chh), r1 = Math.ceil((sy + Rs * 2.6) / chh);
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+      if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+      const dx = (c + 0.5) * cw - sx, dy = (r + 0.5) * chh - sy;
+      const d = Math.hypot(dx, dy) / Rs;
+      const ang = Math.atan2(dy, dx) + Math.PI / 2 + spin;
+      const edge = 0.45 + 0.55 * Math.pow(0.5 + 0.5 * Math.cos(5 * ang), 2.2);
+      if (d < edge) {
+        const lit = clamp01(1 - d / edge * 0.7 + (-dx - dy) / Rs * 0.15);
+        const gr = 0.35 + 0.15 * lit, mixL = sLit;
+        const sr = gr + (1 - gr) * mixL, sg = gr + (0.78 + 0.2 * lit - gr) * mixL, sb = gr + 0.05 + (0.25 + 0.5 * lit - gr - 0.05) * mixL;
+        put(r * cols + c, -1e6, pick(R_STAR, lit), sr + (1 - sr) * flash, sg + (1 - sg) * flash, sb + (1 - sb) * flash, sLit > 0.2);
+      }
+    }
+    // thin light rays: long dashed sides, short diagonals, a line going up
+    const rayLen = (k) => Rs * (3.2 + 0.6 * Math.sin(T * 2 + k));
+    const rays = sLit <= 0 ? [] : [[1, 0, '-', 1.6], [-1, 0, '-', 1.6], [0, -1, '|', 1.3], [0.7, -0.7, '/', 0.6], [-0.7, -0.7, '\\', 0.6]];
+    rays.forEach(([dx, dy, ch, lenK], k) => {
+      const len = Rs * 1.1 + (rayLen(k) * lenK * (1 + flash * 1.5) - Rs * 1.1) * sLit, step = Math.min(cw, chh) * 0.95;
+      for (let s = Rs * 1.1; s < len; s += step) {
+        if (ch === '-' && ((s / step) | 0) % 2) continue;
+        const f = 1 - s / len;
+        putXY(sx + dx * s, sy + dy * s, -1e6 + 1, cc(ch), 0.75 * f + 0.25, 0.55 * f + 0.2, 0.2 * f + 0.1, false);
+      }
+    });
+  }
+
+  // ---- falling snow (does not spin with the tree) ----
+  if (showSnow) {
+    for (let i = 0; i < FL; i++) {
+      flake.y[i] -= flake.s[i] * dt;
+      flake.x[i] += (Math.sin(T * 0.8 + flake.p[i]) * 0.12 + 0.1 + 0.08 * Math.sin(T * 0.31)) * dt;   // wind
+      if (flake.y[i] < -0.05 || flake.x[i] > 6.5) resetFlake(i, false);
+      project(flake.x[i], flake.y[i], flake.z[i]);
+      if (PD < 1 || PY > (textRow - 1) * chh) continue;
+      const near = clamp01((10 - PD) / 7);
+      const tw = 0.55 + 0.45 * Math.sin(T * (3 + (flake.p[i] % 4)) + flake.p[i]);   // twinkle
+      const chf = near > 0.72 ? cc('*') : near > 0.45 ? (tw > 0.85 ? cc('*') : cc('+')) : cc('.');
+      const v = (0.45 + 0.55 * near) * (0.6 + 0.4 * tw);
+      putXY(PX, PY, PD, chf, 0.75 * v + 0.2, 0.82 * v + 0.18, 0.95 * v + 0.05, near > 0.7 && tw > 0.8 ? 1 : near > 0.55 ? 2 : 0);
+    }
+  }
+
+  // ---- twinkling stars in the sky ----
+  for (const s of stars) {
+    const tw = 0.5 + 0.5 * Math.sin(T * s.s + s.p);
+    if (tw < 0.25) continue;
+    put(s.r * cols + s.c, 1e8, tw > 0.7 ? cc('+') : tw > 0.5 ? cc('*') : cc('.'), 0.6 * tw + 0.35, 0.62 * tw + 0.35, 0.65 * tw + 0.35, tw > 0.9);
+  }
+
+  // ---- full moon: shaded sphere with craters ----
+  {
+    const { x: mx, y: my, r: Rm } = MOON;
+    const c0 = Math.floor((mx - Rm * 1.6) / cw), c1 = Math.ceil((mx + Rm * 1.6) / cw);
+    const r0 = Math.max(0, Math.floor((my - Rm * 1.6) / chh)), r1 = Math.ceil((my + Rm * 1.6) / chh);
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+      if (c < 0 || c >= cols || r >= rows) continue;
+      const dx = ((c + 0.5) * cw - mx) / Rm, dy = -((r + 0.5) * chh - my) / Rm, q = dx * dx + dy * dy;
+      if (q < 1) {
+        const nzm = Math.sqrt(1 - q);
+        const lit = Math.max(0, -0.28 * dx + 0.12 * dy + 0.95 * nzm);
+        let maria = 0;
+        for (const [bx, by, bs] of MOON_SPOTS) maria += Math.exp(-((dx - bx) ** 2 + (dy - by) ** 2) / bs);
+        const crater = hash(c * 3.1, r * 7.7) > 0.86 ? 0.12 : 0;
+        const v = Math.pow(lit, 0.75) * (0.98 - 0.38 * Math.min(1, maria) - crater);
+        put(r * cols + c, 1e7, pick(R_MOON, v), 0.95 * v + 0.05, 0.94 * v + 0.05, 0.85 * v + 0.08, 2);
+      } else if (q < 2.3 && hash(c, r) > 0.55) {
+        const h = 1 - (Math.sqrt(q) - 1) / 0.52;
+        put(r * cols + c, 1e7 + 1, cc('.'), 0.35 * h + 0.1, 0.42 * h + 0.12, 0.6 * h + 0.18, false);
+      }
+    }
+  }
+
+  // ---- far pine treeline on the horizon ----
+  for (let c = 0; c < cols; c++) {
+    const h = pines[c]; if (h < 0.4) continue;
+    const top = HZ_ROW - Math.ceil(h);
+    for (let r = Math.max(0, top); r <= HZ_ROW; r++) {
+      const edgeL = c > 0 && pines[c - 1] < pines[c] - 0.6;
+      const isTop = r === top;
+      const chT = isTop ? (h % 1 > 0.5 ? cc('^') : cc('A')) : edgeL ? cc('/') : (hash(c, r) > 0.5 ? cc('#') : cc('%'));
+      const moonlit = edgeL || isTop ? 0.07 : 0;
+      put(r * cols + c, 45, chT, 0.05 + moonlit, 0.08 + moonlit * 1.2, 0.14 + moonlit * 1.6, false);
+    }
+  }
+
+  // ---- Santa's sleigh and reindeer flying across the sky ----
+  drawSleigh(dt);
+
+  // ---- sky-writing: Santa's sparkle trail writes the greeting behind the tree ----
+  if (SKY && T > SL_START) {
+    const ph = T - SL_START, cyc = Math.floor(ph / SL_PERIOD), tin = ph % SL_PERIOD;
+    const dir = cyc % 2 ? 1 : -1, writing = tin < SL_DUR;
+    const fade = writing ? 1 : clamp01((SL_PERIOD - 1.2 - tin) / 3);       // hold, then fade before the next pass
+    const seen = c => !writing || (dir < 0 ? c >= SL_BACK_C : c <= SL_BACK_C);
+    if (fade > 0) {
+      for (let r = 0; r < SKY.n; r++) for (let c = 0; c < cols; c++) {
+        const a = SKY.mask[r * cols + c];
+        if (a < 0.35 || !seen(c)) continue;
+        const rr = SKY.row0 + r; if (rr < 0 || rr >= textRow) continue;
+        const front = writing && Math.abs(c - SL_BACK_C) < 3;
+        const spark = hash(c * 7.3 + r, Math.floor(T * 6)) > (PORTRAIT ? 0.993 : 0.97);
+        const gold = PORTRAIT ? a > 0.62 : Math.sin(c * 0.12 - T * 2.2 + r * 0.4) > 0.1;   // phones: solid gold letters, red edges
+        const v = (0.55 + 0.45 * a) * fade;
+        let cr = gold ? 1 : 0.95, cg = gold ? 0.8 : 0.22, cb = gold ? 0.32 : 0.18;
+        if (front || spark) { cr = 1; cg = 0.97; cb = 0.85; }
+        put(rr * cols + c, 40, front || spark ? cc('*') : a > 0.8 ? cc('#') : a > 0.6 ? cc('*') : cc('+'), cr * v, cg * v, cb * v, a > 0.6 || front);
+      }
+      if (SKY.from) for (let k = 0; k < SKY.from.length; k++) {
+        const c = SKY.fromCol + k; if (SKY.from[k] === ' ' || !seen(c) || SKY.fromRow >= textRow) continue;
+        put(SKY.fromRow * cols + c, 40, cc(SKY.from[k]), 0.95 * fade, 0.82 * fade, 0.55 * fade, true);
+      }
+    }
+  }
+
+  // ---- fireworks (click) + shooting stars ----
+  drawFx(dt);
+
+  // ================= draw =================
+  ctx.shadowBlur = 0;
+  ctx.drawImage(bg, 0, 0, W, H);
+  if (PORTRAIT) {
+    // phones: fill the tree's cells with a dark body so the sky does not show through the shaded side
+    // each cell is tinted with a dim copy of its own lit colour, so the body itself shows light and shade
+    const body = new Map();
+    for (let i = 0; i < textRow * cols; i++) {
+      if (!solid[i]) continue;
+      const k = och[i] ? 0.26 : 0;
+      const key = ((Math.min(15, (oR[i] * k + 0.008) * 60) | 0) << 8) | ((Math.min(15, (oG[i] * k + 0.035) * 60) | 0) << 4) | (Math.min(15, (oB[i] * k + 0.025) * 60) | 0);
+      let arr = body.get(key); if (!arr) body.set(key, arr = []); arr.push(i);
+    }
+    for (const [key, arr] of body) {
+      ctx.fillStyle = `rgb(${((key >> 8) & 15) * 4.25 | 0},${((key >> 4) & 15) * 4.25 | 0},${(key & 15) * 4.25 | 0})`;
+      ctx.beginPath();
+      for (const i of arr) { const r = (i / cols) | 0; ctx.rect((i - r * cols) * cw, r * chh, cw + 0.5, chh + 0.5); }
+      ctx.fill();
+    }
+  }
+  const groups = new Map(), glowG = new Map(), softG = new Map();
+  let letters = 0;
+  for (let i = 0; i < N; i++) {
+    if (!och[i]) continue;
+    letters++;
+    const key = ((Math.min(31, oR[i] * 31.99) | 0) << 10) | ((Math.min(31, oG[i] * 31.99) | 0) << 5) | (Math.min(31, oB[i] * 31.99) | 0);
+    const m = oGl[i] === 1 ? glowG : groups;
+    if (oGl[i] === 2) { let a2 = softG.get(key); if (!a2) softG.set(key, a2 = []); a2.push(i); }
+    let arr = m.get(key); if (!arr) m.set(key, arr = []);
+    arr.push(i);
+  }
+  const drawGroups = (c2, m) => {
+    for (const [key, arr] of m) {
+      const r = ((key >> 10) & 31) * 8.2 | 0, g = ((key >> 5) & 31) * 8.2 | 0, b = (key & 31) * 8.2 | 0;
+      c2.fillStyle = `rgb(${r},${g},${b})`;
+      for (const i of arr) { const rr = (i / cols) | 0; c2.fillText(CH[och[i]], (i - rr * cols) * cw, rr * chh); }
+    }
+  };
+  drawGroups(ctx, groups);
+  // glow: draw bright letters on a half-size layer, blur it once, add it on top
+  gctx.clearRect(0, 0, W, H);
+  gctx.globalAlpha = 0.45; drawGroups(gctx, softG); gctx.globalAlpha = 1;
+  drawGroups(gctx, glowG);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const gk = Math.min(1, FONT / 12);                                   // glow scales with the letter size (phones)
+  ctx.filter = `blur(${5 * gk}px)`; ctx.drawImage(glowCv, 0, 0, W, H);
+  ctx.filter = `blur(${14 * gk}px)`; ctx.globalAlpha = 0.7; ctx.drawImage(glowCv, 0, 0, W, H);
+  ctx.restore();
+  drawGroups(ctx, glowG);
+
+  // HUD
+  ctx.fillStyle = 'rgb(96,104,122)';
+  const deg = ((angle * 180 / Math.PI) % 360 + 360) % 360;
+  const hud = PORTRAIT ? [`lights ${litCount}  ·  ${fps.toFixed(0)} fps`, 'tap: fireworks · drag: spin'] : [
+    `rotation ${deg.toFixed(1)}°    lights ${litCount}    letters ${letters.toLocaleString()}`,
+    `lighting: ${P.name}${mouseLight ? ' + mouse' : ''}    bulbs: ${BULB_NAMES[bulbMode]}    ${fps.toFixed(0)} fps`,
+    'click: fireworks · drag spin · L lighting · M mouse light · B bulbs · S snow · N sound · Q QR · R replay · space pause · +/- size',
+  ];
+  hud.forEach((s, k) => ctx.fillText(s, cw, (rows - hud.length - 0.6 + k * 1.15) * chh));
+  const ts = `t ${T.toFixed(2)}s`;
+  ctx.fillStyle = 'rgb(240,170,90)';
+  ctx.fillText(ts, W - (ts.length + 1) * cw, chh * 0.4);
+
+  requestAnimationFrame(frame);
+}
+
+// ================= moon + sleigh data =================
+const R_MOON = ramp('.:-=+*o%#@');
+const MOON_SPOTS = [[-0.3, 0.25, 0.06], [0.15, 0.38, 0.04], [0.28, -0.08, 0.05], [-0.08, -0.32, 0.03], [0.38, 0.18, 0.02], [-0.42, -0.05, 0.02]];
+// ================= 3D sleigh + reindeer (built from shaded shapes) =================
+const SL_START = 12.5, SL_PERIOD = 22, SL_DUR = 11, SL_SCALE = 1.0;
+let SL_BACK_C = -999;
+const SLP = { x: [], y: [], z: [], nx: [], ny: [], nz: [], col: [], grp: [] };
+// 0 red, 1 white, 2 skin, 3 gold, 4 sack, 5 deer brown, 6 antler, 7 red nose, 8 black, 9 light fur
+const SL_COLS = [[0.85, 0.08, 0.08], [0.95, 0.95, 1], [1, 0.74, 0.58], [1, 0.76, 0.25], [0.5, 0.32, 0.16],
+  [0.48, 0.3, 0.15], [0.86, 0.72, 0.5], [1, 0.12, 0.08], [0.06, 0.05, 0.05], [0.72, 0.56, 0.4]];
+const SL_GROUPS = [];   // per group: pivot + per-frame swing angle and offset
+function slAdd(x, y, z, nx, ny, nz, col, grp) {
+  const m = Math.hypot(nx, ny, nz) || 1;
+  SLP.x.push(x); SLP.y.push(y); SLP.z.push(z); SLP.nx.push(nx / m); SLP.ny.push(ny / m); SLP.nz.push(nz / m);
+  SLP.col.push(col); SLP.grp.push(grp);
+}
+function ellip(cx_, cy_, cz_, a, b, c, col, grp) {
+  const area = 4 * Math.PI * Math.pow((Math.pow(a * b, 1.6) + Math.pow(a * c, 1.6) + Math.pow(b * c, 1.6)) / 3, 1 / 1.6);
+  const n = Math.max(20, Math.round(area * 4200)), ga = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < n; i++) {
+    const uy = 1 - 2 * (i + 0.5) / n, rr = Math.sqrt(1 - uy * uy), th = ga * i;
+    const ux = Math.cos(th) * rr, uz = Math.sin(th) * rr;
+    slAdd(cx_ + a * ux, cy_ + b * uy, cz_ + c * uz, ux / a, uy / b, uz / c, col, grp);
+  }
+}
+function tube(pts, r0, r1, col, grp) {       // a tapered tube along a polyline
+  for (let s = 0; s < pts.length - 1; s++) {
+    const [ax, ay, az] = pts[s], [bx, by, bz] = pts[s + 1];
+    const dx = bx - ax, dy = by - ay, dz = bz - az, L = Math.hypot(dx, dy, dz);
+    const tx = dx / L, ty = dy / L, tz = dz / L;
+    let ux = -ty, uy = tx, uz = 0; if (Math.hypot(ux, uy) < 0.1) { ux = 0; uy = -tz; uz = ty; }
+    const um = Math.hypot(ux, uy, uz); ux /= um; uy /= um; uz /= um;
+    const vx = ty * uz - tz * uy, vy = tz * ux - tx * uz, vz = tx * uy - ty * ux;
+    const steps = Math.max(2, Math.round(L / 0.008));
+    for (let k = 0; k <= steps; k++) {
+      const t = k / steps, g = (s + t) / (pts.length - 1), r = r0 + (r1 - r0) * g;
+      const ring = Math.max(6, Math.round(r * 420));
+      for (let j = 0; j < ring; j++) {
+        const a = j / ring * Math.PI * 2, nx = ux * Math.cos(a) + vx * Math.sin(a), ny = uy * Math.cos(a) + vy * Math.sin(a), nz = uz * Math.cos(a) + vz * Math.sin(a);
+        slAdd(ax + dx * t + nx * r, ay + dy * t + ny * r, az + dz * t + nz * r, nx, ny, nz, col, grp);
+      }
+    }
+  }
+}
+function boxPts(cx_, cy_, cz_, w, h, d, col, trimCol, grp) {
+  const faces = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  for (const [fx, fy, fz] of faces) {
+    const fw = fx ? d * h : fy ? w * d : w * h, n = Math.round(fw * 4200);
+    for (let i = 0; i < n; i++) {
+      let x = (Math.random() - 0.5) * w, y = (Math.random() - 0.5) * h, z = (Math.random() - 0.5) * d;
+      if (fx) x = fx * w / 2; if (fy) y = fy * h / 2; if (fz) z = fz * d / 2;
+      const trim = trimCol >= 0 && y > h / 2 - 0.035;
+      slAdd(cx_ + x, cy_ + y, cz_ + z, fx, fy, fz, trim ? trimCol : col, grp);
+    }
+  }
+}
+function buildSleighModel() {
+  for (const k in SLP) SLP[k].length = 0;
+  SL_GROUPS.length = 0;
+  SL_GROUPS.push({ pv: [0, 0, 0], kind: 'static' });                       // group 0: sleigh + Santa
+  // sleigh body, seat back, trim, curled fronts, runners
+  boxPts(0, 0.18, 0, 0.95, 0.32, 0.55, 0, 3, 0);
+  boxPts(-0.4, 0.44, 0, 0.16, 0.34, 0.55, 0, 3, 0);
+  for (const sd of [1, -1]) {
+    const curl = []; for (let k = 0; k <= 10; k++) { const a = -Math.PI / 2 + k / 10 * Math.PI * 1.4; curl.push([0.47 + Math.cos(a) * 0.12, 0.36 + Math.sin(a) * 0.12, 0.27 * sd]); }
+    tube(curl, 0.03, 0.02, 3, 0);
+    tube([[-0.55, -0.06, 0.21 * sd], [0.45, -0.06, 0.21 * sd], [0.6, 0.03, 0.21 * sd], [0.63, 0.16, 0.21 * sd], [0.57, 0.22, 0.21 * sd]], 0.024, 0.02, 3, 0);
+    tube([[-0.3, -0.06, 0.21 * sd], [-0.3, 0.03, 0.21 * sd]], 0.016, 0.016, 3, 0);
+    tube([[0.3, -0.06, 0.21 * sd], [0.3, 0.03, 0.21 * sd]], 0.016, 0.016, 3, 0);
+  }
+  // Santa
+  ellip(-0.1, 0.5, 0, 0.19, 0.21, 0.19, 0, 0);
+  ellip(-0.1, 0.46, 0, 0.196, 0.035, 0.196, 8, 0);                          // belt
+  ellip(-0.03, 0.47, 0, 0.03, 0.03, 0.02, 3, 0);                            // buckle
+  for (const sd of [1, -1]) { ellip(0.07, 0.53, 0.16 * sd, 0.14, 0.05, 0.05, 0, 0); ellip(0.2, 0.5, 0.15 * sd, 0.045, 0.045, 0.045, 8, 0); }
+  ellip(-0.05, 0.8, 0, 0.1, 0.1, 0.1, 2, 0);                                // face
+  ellip(0.02, 0.72, 0, 0.07, 0.1, 0.095, 1, 0);                             // beard
+  ellip(-0.06, 0.87, 0, 0.11, 0.03, 0.11, 1, 0);                            // hat fur
+  tube([[-0.06, 0.88, 0], [-0.12, 0.98, 0], [-0.22, 1.03, 0]], 0.085, 0.015, 0, 0);
+  ellip(-0.24, 1.03, 0, 0.04, 0.04, 0.04, 1, 0);                            // bobble
+  ellip(-0.38, 0.66, 0, 0.15, 0.19, 0.17, 4, 0);                            // sack
+  // four reindeer in two pairs
+  const DEER = [[1.1, 0.33, 0.24, false], [1.1, 0.33, -0.24, false], [1.9, 0.36, 0.24, true], [1.9, 0.36, -0.24, false]];
+  DEER.forEach(([ox, oy, oz, lead], k) => {
+    const g = SL_GROUPS.length; SL_GROUPS.push({ pv: [ox, oy, oz], kind: 'deer', k });
+    ellip(ox, oy, oz, 0.3, 0.13, 0.12, 5, g);
+    ellip(ox + 0.27, oy + 0.12, oz, 0.09, 0.14, 0.075, 5, g);
+    ellip(ox + 0.38, oy + 0.27, oz, 0.11, 0.065, 0.065, 5, g);
+    ellip(ox + 0.48, oy + 0.245, oz, 0.05, 0.04, 0.04, 9, g);
+    ellip(ox + 0.535, oy + 0.25, oz, 0.03, 0.03, 0.03, lead ? 7 : 8, g);
+    ellip(ox - 0.31, oy + 0.07, oz, 0.04, 0.04, 0.035, 1, g);
+    ellip(ox, oy - 0.06, oz, 0.22, 0.07, 0.1, 9, g);                        // light belly
+    for (const sd of [1, -1]) {
+      tube([[ox + 0.35, oy + 0.32, oz + 0.04 * sd], [ox + 0.3, oy + 0.45, oz + 0.1 * sd], [ox + 0.24, oy + 0.56, oz + 0.15 * sd]], 0.016, 0.01, 6, g);
+      tube([[ox + 0.3, oy + 0.45, oz + 0.1 * sd], [ox + 0.38, oy + 0.53, oz + 0.12 * sd]], 0.012, 0.008, 6, g);
+      tube([[ox + 0.27, oy + 0.51, oz + 0.13 * sd], [ox + 0.22, oy + 0.61, oz + 0.09 * sd]], 0.012, 0.008, 6, g);
+    }
+    for (const [hx, front] of [[0.2, 1], [-0.2, 0]]) for (const sd of [1, -1]) {
+      const lg = SL_GROUPS.length; SL_GROUPS.push({ pv: [ox + hx, oy - 0.06, oz + 0.07 * sd], kind: 'leg', k, front });
+      tube([[ox + hx, oy - 0.06, oz + 0.07 * sd], [ox + hx, oy - 0.38, oz + 0.07 * sd]], 0.03, 0.022, 5, lg);
+      ellip(ox + hx, oy - 0.39, oz + 0.07 * sd, 0.03, 0.02, 0.03, 8, lg);
+    }
+  });
+  // gold reins: Santa's hands -> back pair -> lead pair
+  for (const sd of [1, -1]) {
+    tube([[0.2, 0.5, 0.15 * sd], [0.75, 0.42, 0.22 * sd], [1.37, 0.45, 0.24 * sd]], 0.007, 0.007, 3, 0);
+    tube([[1.4, 0.47, 0.24 * sd], [1.62, 0.4, 0.24 * sd]], 0.007, 0.007, 3, 0);
+  }
+  for (const k in SLP) SLP[k] = Float32Array.from(SLP[k]);
+}
+buildSleighModel();
+const R_SL = ramp('.:-=+*oxX#%@');
+
+function drawSleigh(dt) {
+  const ph = T - SL_START;
+  if (ph > 0 && (ph % SL_PERIOD) / SL_DUR <= 1) {
+    const cyc = Math.floor(ph / SL_PERIOD), p = (ph % SL_PERIOD) / SL_DUR;
+    const dir = cyc % 2 ? 1 : -1;                                   // -1 = flying right to left
+    // curved 3D flight path: swings away from us mid-flight, rises and falls
+    const px = dir * (-17 + 34 * p), pz = 6.5 + 2.0 * Math.sin(p * Math.PI);
+    const py = SL_ALT + 0.45 * Math.sin(p * Math.PI) + 0.08 * Math.sin(T * 2.3);
+    const vx = dir * 34, vz = 2.0 * Math.PI * Math.cos(p * Math.PI);
+    const yaw = Math.atan2(vz, vx), cyw = Math.cos(yaw), syw = Math.sin(yaw);
+    const roll = -0.28 * Math.cos(p * Math.PI) * dir, crl = Math.cos(roll), srl = Math.sin(roll);
+    const pitch = 0.06 * Math.sin(T * 2.3), cpt = Math.cos(pitch), spt = Math.sin(pitch);
+    // per-group animation: gallop bob + leg swing
+    const gA = [], gT = [];
+    for (const G of SL_GROUPS) {
+      if (G.kind === 'static') { gA.push(0); gT.push(0); continue; }
+      const phase = T * 9 + G.k * 1.1, bob = 0.035 * Math.sin(phase * 2);
+      gT.push(bob);
+      gA.push(G.kind === 'leg' ? (G.front ? 0.65 : -0.65) * Math.sin(phase) : 0.05 * Math.sin(phase));
+    }
+    const Lw = camToLocal(LkCam, 1, 0), Vw = camToLocal([0, 0, -1], 1, 0);
+    const Hx = Lw[0] + Vw[0], Hy = Lw[1] + Vw[1], Hz = Lw[2] + Vw[2], Hm = Math.hypot(Hx, Hy, Hz) || 1;
+    const n = SLP.x.length, S = SL_SCALE;
+    for (let i = 0; i < n; i++) {
+      const g = SLP.grp[i], G = SL_GROUPS[g], a = gA[g];
+      let x = SLP.x[i], y = SLP.y[i], z = SLP.z[i], nx = SLP.nx[i], ny = SLP.ny[i], nz = SLP.nz[i];
+      if (a) {                                                       // swing around the group's pivot (in the x-y plane)
+        const ca2 = Math.cos(a), sa2 = Math.sin(a), rx = x - G.pv[0], ry = y - G.pv[1];
+        x = G.pv[0] + rx * ca2 - ry * sa2; y = G.pv[1] + rx * sa2 + ry * ca2;
+        const tnx = nx * ca2 - ny * sa2; ny = nx * sa2 + ny * ca2; nx = tnx;
+      }
+      y += gT[g];
+      x = (x - 0.9) * S; y *= S; z *= S;                             // centre the team, then scale
+      // pitch (nose up/down), roll (bank), yaw (heading)
+      let t1 = x * cpt - y * spt; y = x * spt + y * cpt; x = t1;
+      t1 = nx * cpt - ny * spt; ny = nx * spt + ny * cpt; nx = t1;
+      t1 = y * crl - z * srl; z = y * srl + z * crl; y = t1;
+      t1 = ny * crl - nz * srl; nz = ny * srl + nz * crl; ny = t1;
+      const wx = x * cyw - z * syw + px, wz = x * syw + z * cyw + pz, wy = y + py;
+      const wnx = nx * cyw - nz * syw, wnz = nx * syw + nz * cyw, wny = ny;
+      const facing = wnx * Vw[0] + wny * Vw[1] + wnz * Vw[2];
+      if (facing < -0.2) continue;                                   // back side: hidden anyway
+      project(wx, wy, wz);
+      if (PX < 0 || PY < 0) continue;
+      const c = (PX / cw) | 0, r = (PY / chh) | 0;
+      if (c >= cols || r >= textRow) continue;
+      const idx = r * cols + c;
+      if (PD >= zb[idx]) continue;
+      const col = SL_COLS[SLP.col[i]];
+      const kd = Math.max(0, wnx * Lw[0] + wny * Lw[1] + wnz * Lw[2]) * P.keyI;
+      const rim = Math.pow(1 - Math.max(0, facing), 3) * P.rimI * 0.45;
+      const spec = Math.pow(Math.max(0, (wnx * Hx + wny * Hy + wnz * Hz) / Hm), 26) * P.keyI * (SLP.col[i] === 3 || SLP.col[i] === 0 ? 1.2 : 0.3);
+      const amb = 0.34 + 0.14 * wny;
+      let rr = col[0] * (amb + kd * P.keyC[0]) + rim * P.rimC[0] + spec;
+      let gg = col[1] * (amb + kd * P.keyC[1]) + rim * P.rimC[1] + spec;
+      let bb = col[2] * (amb + kd * P.keyC[2]) + rim * P.rimC[2] + spec;
+      rr = 1 - Math.exp(-rr * 1.7); gg = 1 - Math.exp(-gg * 1.7); bb = 1 - Math.exp(-bb * 1.7);
+      const lum = 0.3 * rr + 0.59 * gg + 0.11 * bb;
+      const nose = SLP.col[i] === 7;
+      put(idx, PD, nose ? cc('@') : pick(R_SL, clamp01(lum * 1.55)), nose ? 1 : rr, nose ? 0.2 : gg, nose ? 0.15 : bb, nose || spec > 0.6 ? 1 : 0);
+    }
+    // magic sparkle trail from the back of the sleigh
+    const bx = (-0.7 - 0.9) * S;
+    project(bx * cyw + px, 0.25 * S + py, bx * syw + pz);
+    const backC = PX / cw, backR = PY / chh;
+    SL_BACK_C = backC;
+    for (let k = 0; k < 3; k++) trail.push({ c: backC + Math.random() * 2 - 1, r: backR + Math.random() * 1.5,
+      vc: -dir * (2 + Math.random() * 4), vr: 0.6 + Math.random() * 1.6, life: 1 });
+  }
+  for (const q of trail) {
+    q.c += q.vc * dt; q.r += q.vr * dt; q.life -= dt / 1.8;
+    if (q.life <= 0) continue;
+    const c = Math.round(q.c), r = Math.round(q.r);
+    if (c < 0 || c >= cols || r < 0 || r >= textRow) continue;
+    const tw = hash(q.c, Math.floor(T * 10)) > 0.3 ? 1 : 0.5, v = q.life * tw;
+    put(r * cols + c, 31, q.life > 0.65 ? cc('*') : q.life > 0.35 ? cc('+') : cc('.'), 1 * v + 0.1, 0.85 * v + 0.1, 0.45 * v + 0.15, q.life > 0.5 ? 1 : 2);
+  }
+  if (trail.length > 600 || (trail.length && trail[0].life <= 0)) trail = trail.filter(q => q.life > 0);
+}
+
+// ================= sky-writing layout =================
+// "MERRY" goes left of the tree and "CHRISTMAS" right of it, so the tree never hides the words
+function buildSkyText() {
+  const face = fs => `900 ${fs}px "Arial Black", Impact, "Helvetica Neue", Arial, sans-serif`;
+  let n, row0, oc, o, fromRow, fromCol;
+  const from = FROM_NAME ? '- from ' + FROM_NAME.charAt(0) + FROM_NAME.slice(1).toLowerCase() + ' -' : '';
+  if (PORTRAIT) {
+    // phone / tablet: words stacked and centred in the sky between the moon and the star
+    row0 = 2;
+    project(0, HT + 0.55, 0); const starTop = Math.floor(PY / chh) - 1;
+    const words = TO_NAME ? ['MERRY', 'CHRISTMAS', TO_NAME + '!'] : ['MERRY', 'CHRISTMAS'];
+    const lineRows = Math.max(3, Math.min(12, Math.floor((starTop - row0 - (from ? 1 : 0)) / words.length)));
+    n = lineRows * words.length;
+    oc = document.createElement('canvas'); oc.width = Math.ceil(W); oc.height = Math.ceil(n * chh);
+    o = oc.getContext('2d'); o.fillStyle = '#fff'; o.textBaseline = 'alphabetic'; o.textAlign = 'center';
+    let fs = lineRows * chh / 0.74 * 0.9; o.font = face(fs);
+    fs *= Math.min(1, ...words.map(w => W * 0.92 / o.measureText(w).width)); o.font = face(fs);
+    words.forEach((w, k) => o.fillText(w, W / 2, (k + 0.88) * lineRows * chh));
+    fromRow = row0 + n; fromCol = Math.floor((cols - from.length) / 2);
+  } else {
+    // desktop: "MERRY" left of the tree, "CHRISTMAS" right of it, so the tree never hides the words
+    row0 = Math.ceil((MOON.y + MOON.r * 1.25) / chh) + 1;
+    const lines = TO_NAME ? 2 : 1;
+    const lineRows = Math.max(4, Math.min(9, Math.floor((HZ_ROW - row0 - 3) / (lines + 0.4))));
+    n = lineRows * lines + 1;
+    const midPx = (row0 + lineRows * 0.5) * chh;
+    let bestY = HT, bestD = 1e9;
+    for (let y = 0; y <= HT; y += 0.02) { project(0, y, 0); const d = Math.abs(PY - midPx); if (d < bestD) { bestD = d; bestY = y; } }
+    const u = clamp01((bestY - Y0) / (HT - Y0)), rad = RMAX * (1 - u) * 1.05 + 0.15;
+    project(rad, bestY, 0); const gap = Math.max(PX - cx, cw * 6) + cw * 3;
+    oc = document.createElement('canvas'); oc.width = Math.ceil(W); oc.height = Math.ceil(n * chh);
+    o = oc.getContext('2d'); o.fillStyle = '#fff'; o.textBaseline = 'alphabetic';
+    let fs = lineRows * chh / 0.74;
+    const sideW = W / 2 - gap - cw * 2;
+    o.font = face(fs);
+    fs *= Math.min(1, sideW / o.measureText('MERRY').width, sideW / o.measureText('CHRISTMAS').width,
+      TO_NAME ? sideW / o.measureText(TO_NAME + '!').width : 1);
+    o.font = face(fs);
+    const base1 = lineRows * chh * 0.92;
+    o.textAlign = 'right'; o.fillText('MERRY', W / 2 - gap, base1);
+    o.textAlign = 'left'; o.fillText('CHRISTMAS', W / 2 + gap, base1);
+    if (TO_NAME) o.fillText(TO_NAME + '!', W / 2 + gap, base1 + lineRows * chh);
+    fromRow = row0 + n; fromCol = Math.floor((W / 2 + gap) / cw);
+  }
+  const img = o.getImageData(0, 0, oc.width, oc.height).data;
+  const mask = new Float32Array(cols * n);
+  for (let r = 0; r < n; r++) for (let c = 0; c < cols; c++) {
+    let sum = 0;
+    for (let sy = 0; sy < 3; sy++) for (let sx = 0; sx < 3; sx++) {
+      const x = Math.min(oc.width - 1, Math.floor((c + (sx + 0.5) / 3) * cw)), y = Math.min(oc.height - 1, Math.floor((r + (sy + 0.5) / 3) * chh));
+      sum += img[(y * oc.width + x) * 4 + 3];
+    }
+    mask[r * cols + c] = sum / (9 * 255);
+  }
+  SKY = { mask, row0, n, from, fromRow, fromCol };
+  // fly Santa a little above the words
+  const targetPx = Math.max(chh * 3, (row0 - (PORTRAIT ? 3 : 4)) * chh);
+  let bestA = 5.3, bestD = 1e9;
+  for (let y = 3; y <= 12; y += 0.05) { project(0, y, 7.5); const d = Math.abs(PY - targetPx); if (d < bestD) { bestD = d; bestA = y; } }
+  SL_ALT = bestA - 0.45;
+}
+
+// ================= fun extras =================
+// personal greeting: index.html?to=Alex&from=Sam  (letters, numbers and spaces only, max 14 chars)
+const QS = new URLSearchParams(location.search);
+const cleanName = v => (v || '').toUpperCase().replace(/[^A-Z0-9 ]/g, '').trim().slice(0, 14);
+// ...or on a shared link: #alex  or  #alex-from-sam  (hyphens become spaces)
+let TO_NAME = '', FROM_NAME = '';
+function readNames() {
+  let h = ''; try { h = decodeURIComponent((location.hash || '').slice(1)); } catch (e) { h = ''; }
+  const [hTo, hFrom] = h.split(/-from-/i);
+  TO_NAME = cleanName(QS.get('to') || (hTo || '').replace(/-/g, ' '));
+  FROM_NAME = cleanName(QS.get('from') || (hFrom || '').replace(/-/g, ' '));
+  document.title = TO_NAME ? 'Merry Christmas, ' + TO_NAME.charAt(0) + TO_NAME.slice(1).toLowerCase() + '!' : 'ASCII Christmas Tree';
+}
+readNames();
+addEventListener('hashchange', () => { readNames(); if (cols) buildSkyText(); });
+
+let sparks = [], meteors = [], nextMeteor = 4;
+const FW_COLS = [[1, 0.3, 0.25], [1, 0.8, 0.3], [0.4, 1, 0.5], [0.45, 0.7, 1], [1, 0.5, 0.9], [1, 1, 1]];
+function firework(c, r, o = {}) {
+  const col = FW_COLS[(Math.random() * FW_COLS.length) | 0], col2 = FW_COLS[(Math.random() * FW_COLS.length) | 0];
+  const n = (o.big ? 130 : 70) + (Math.random() * 40) | 0, sp0 = o.big ? 12 : 9;
+  for (let k = 0; k < n; k++) {
+    const a = k / n * Math.PI * 2 + Math.random() * 0.1, sp = sp0 + Math.random() * 9;
+    sparks.push({ c, r, vc: Math.cos(a) * sp * 1.6, vr: Math.sin(a) * sp, life: 1, col: k % 3 ? col : col2, decay: 0.55 + Math.random() * 0.4,
+      d: o.depth ?? -5e5, crackle: !!o.crackle && k % 2 === 0 });
+  }
+  const pan = scrPan(c);
+  SFX.bang(pan, o.big);
+  if (o.crackle) SFX.crackle(pan, 0.55);
+}
+// the show after the greeting is written: rockets shoot up from behind the hills and burst
+let rockets = [], rocketQ = [];
+function fireworkShow() {
+  const n = PORTRAIT ? 7 : 11, t0 = T + 0.2;
+  for (let k = 0; k < n; k++) rocketQ.push({ at: t0 + k * 0.42 + Math.random() * 0.25 });
+  rocketQ.push({ at: t0 + n * 0.42 + 0.5, big: true }, { at: t0 + n * 0.42 + 0.58, big: true });   // grand finale
+}
+function launchRocket(big) {
+  const c = cols * (0.1 + 0.8 * Math.random()), r0 = HZ_ROW, tr = Math.max(2, HZ_ROW * (0.1 + 0.35 * Math.random()));
+  const dur = 0.9 + Math.random() * 0.45;
+  rockets.push({ c, r: r0, vr: (tr - r0) / dur, vc: (Math.random() - 0.5) * 6, life: dur, trail: [], big: big || Math.random() < 0.25 });
+  SFX.launch(dur, scrPan(c));
+}
+function drawFx(dt) {
+  // rockets: rise with a sparkling trail, then burst (behind the tree, in front of the sky-writing)
+  for (let k = rocketQ.length - 1; k >= 0; k--) if (T >= rocketQ[k].at) { launchRocket(rocketQ[k].big); rocketQ.splice(k, 1); }
+  for (const k of rockets) {
+    if (dt > 0) { k.trail.push([k.c, k.r]); if (k.trail.length > 10) k.trail.shift(); }
+    k.c += k.vc * dt; k.r += k.vr * dt; k.life -= dt;
+    if (k.life <= 0) { firework(k.c, k.r, { depth: 35, crackle: Math.random() < 0.5, big: k.big }); k.dead = true; continue; }
+    k.trail.forEach(([c, r], j) => {
+      const c0 = Math.round(c), r0 = Math.round(r); if (c0 < 0 || c0 >= cols || r0 < 0 || r0 >= rows) return;
+      const v = (j + 1) / k.trail.length;
+      put(r0 * cols + c0, 35, j > 7 ? cc('|') : hash(c * 3 + j, Math.floor(T * 20)) > 0.5 ? cc(':') : cc('.'), v, 0.75 * v, 0.4 * v, j > 6);
+    });
+    const hc = Math.round(k.c), hr = Math.round(k.r);
+    if (hc >= 0 && hc < cols && hr >= 0 && hr < rows) put(hr * cols + hc, 34, cc('*'), 1, 0.95, 0.8, true);
+  }
+  if (rockets.length && rockets.some(k => k.dead)) rockets = rockets.filter(k => !k.dead);
+  // firework sparks: burst out, slow down, fall, fade
+  for (const q of sparks) {
+    q.vc *= Math.pow(0.12, dt); q.vr = q.vr * Math.pow(0.12, dt) + 9 * dt;
+    q.c += q.vc * dt; q.r += q.vr * dt; q.life -= dt * q.decay;
+    if (q.life <= 0) continue;
+    const c = Math.round(q.c), r = Math.round(q.r);
+    if (c < 0 || c >= cols || r < 0 || r >= rows) continue;
+    const flick = hash(q.c * 3, Math.floor(T * 14)) > 0.25 ? 1 : 0.45;
+    let v = Math.min(1, q.life * 1.3) * flick, cr = q.col[0], cg = q.col[1], cb = q.col[2];
+    let ch = q.life > 0.6 ? cc('*') : q.life > 0.3 ? cc('+') : cc('.'), glow = q.life > 0.35;
+    if (q.crackle && q.life < 0.62) {                                  // crackle: gold sparks that pop on and off
+      const on = hash(q.c * 5.1 + q.r, Math.floor(T * 22)) > 0.55;
+      cr = 1; cg = 0.9; cb = 0.6; ch = on ? cc('*') : cc('.'); glow = on; v = on ? 1 : 0.3;
+    }
+    put(r * cols + c, q.d ?? -5e5, ch, cr * v, cg * v, cb * v, glow);
+  }
+  if (sparks.length > 2000 || (sparks.length && sparks[0].life <= 0)) sparks = sparks.filter(q => q.life > 0);
+  // shooting stars every few seconds in the upper sky
+  if (T > nextMeteor) {
+    nextMeteor = T + 5 + Math.random() * 7;
+    const fromLeft = Math.random() < 0.5;
+    SFX.meteor(fromLeft ? -0.4 : 0.4);
+    meteors.push({ c: fromLeft ? Math.random() * cols * 0.5 : cols * (0.5 + Math.random() * 0.5), r: Math.random() * HZ_ROW * 0.35,
+      vc: (fromLeft ? 1 : -1) * (45 + Math.random() * 30), vr: 14 + Math.random() * 8, life: 1 });
+  }
+  for (const m of meteors) {
+    m.c += m.vc * dt; m.r += m.vr * dt; m.life -= dt * 1.1;
+    if (m.life <= 0) continue;
+    for (let k = 0; k < 14; k++) {                                     // head + fading tail
+      const c = Math.round(m.c - m.vc * k * 0.012), r = Math.round(m.r - m.vr * k * 0.012);
+      if (c < 0 || c >= cols || r < 0 || r >= HZ_ROW) continue;
+      const v = m.life * (1 - k / 14);
+      put(r * cols + c, 5e7, k === 0 ? cc('*') : k < 4 ? cc(m.vc > 0 ? '\\' : '/') : cc('.'), 0.8 * v + 0.15, 0.88 * v + 0.15, v + 0.15, k < 3);
+    }
+  }
+  if (meteors.length > 8) meteors = meteors.filter(m => m.life > 0);
+}
+
+
+// ================= sound (Web Audio: every sound is synthesised, no audio files) =================
+const AU = { ctx: null, master: null, rev: null, noise: null, on: true, last: {} };
+try { AU.on = localStorage.getItem('xmas-sound') !== 'off'; } catch (e) {}
+function auInit() {
+  if (AU.ctx) { if (AU.ctx.state !== 'running') AU.ctx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}   // iPhone: play even on silent switch
+  const a = AU.ctx = new AC();
+  a.onstatechange = updSndBtn;
+  const comp = a.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 6; comp.connect(a.destination);
+  AU.master = a.createGain(); AU.master.gain.value = AU.on ? 0.8 : 0; AU.master.connect(comp);
+  // reverb: a decaying burst of noise makes a wide night-sky echo
+  const len = a.sampleRate * 2.6 | 0, ir = a.createBuffer(2, len, a.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3); }
+  AU.rev = a.createConvolver(); AU.rev.buffer = ir;
+  const rg = a.createGain(); rg.gain.value = 0.5; AU.rev.connect(rg); rg.connect(AU.master);
+  const nb = a.createBuffer(1, a.sampleRate * 2, a.sampleRate), nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  AU.noise = nb;
+  // soft winter wind underneath everything
+  const w = a.createBufferSource(); w.buffer = nb; w.loop = true;
+  const wf = a.createBiquadFilter(); wf.type = 'lowpass'; wf.frequency.value = 420;
+  const wg = a.createGain(); wg.gain.value = 0.035;
+  const lfo = a.createOscillator(); lfo.frequency.value = 0.09; const lg = a.createGain(); lg.gain.value = 0.025;
+  lfo.connect(lg); lg.connect(wg.gain);
+  w.connect(wf); wf.connect(wg); wg.connect(AU.master); w.start(); lfo.start();
+}
+function setSound(on) {
+  AU.on = on;
+  try { localStorage.setItem('xmas-sound', on ? 'on' : 'off'); } catch (e) {}
+  if (on) auInit();
+  if (AU.master) AU.master.gain.setTargetAtTime(on ? 0.8 : 0, AU.ctx.currentTime, 0.05);
+  updSndBtn();
+}
+function updSndBtn() {
+  const b = document.getElementById('snd'); if (!b) return;
+  const waiting = AU.on && (!AU.ctx || AU.ctx.state !== 'running');
+  b.textContent = !AU.on ? '♪ sound off' : waiting ? '♪ tap for sound' : '♪ sound on';
+  b.classList.toggle('wake', waiting);
+}
+const auOK = () => AU.ctx && AU.on && AU.ctx.state === 'running' && !document.hidden;
+function auThrottle(key, gap) { if (!AU.ctx) return false; const n = AU.ctx.currentTime; if ((AU.last[key] || -1) > n - gap) return false; AU.last[key] = n; return true; }
+function auOut(pan = 0, wet = 0.3) {
+  const a = AU.ctx, g = a.createGain();
+  let node = g;
+  if (a.createStereoPanner) { const pn = a.createStereoPanner(); pn.pan.value = Math.max(-1, Math.min(1, pan || 0)); g.connect(pn); node = pn; }
+  node.connect(AU.master);
+  if (wet > 0) { const sg = a.createGain(); sg.gain.value = wet; node.connect(sg); sg.connect(AU.rev); }
+  return g;
+}
+function auTone(f, dur, o = {}) {
+  if (!auOK()) return;
+  const a = AU.ctx, t = a.currentTime + (o.delay || 0);
+  const os = a.createOscillator(); os.type = o.type || 'sine';
+  os.frequency.setValueAtTime(f, t);
+  if (o.f2) os.frequency.exponentialRampToValueAtTime(o.f2, t + (o.glide || dur));
+  const g = a.createGain(), v = o.vol ?? 0.1, at = Math.min(o.attack ?? 0.005, dur * 0.5);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + at); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  os.connect(g); g.connect(auOut(o.pan, o.wet ?? 0.3));
+  os.start(t); os.stop(t + dur + 0.05);
+}
+function auNoise(dur, o = {}) {
+  if (!auOK()) return;
+  const a = AU.ctx, t = a.currentTime + (o.delay || 0);
+  const src = a.createBufferSource(); src.buffer = AU.noise; src.loop = true;
+  const f = a.createBiquadFilter(); f.type = o.ft || 'bandpass'; f.Q.value = o.q ?? 1;
+  f.frequency.setValueAtTime(o.f1 || 1000, t); if (o.f2) f.frequency.exponentialRampToValueAtTime(o.f2, t + dur);
+  const g = a.createGain(), v = o.vol ?? 0.1, at = Math.min(o.attack ?? 0.005, dur * 0.5);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + at); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(f); f.connect(g); g.connect(auOut(o.pan, o.wet ?? 0.3));
+  src.start(t, Math.random() * 1.5, dur + 0.05);
+}
+function auBell(f, o = {}) {   // a bell = a few out-of-tune partials that die away
+  const v = o.vol ?? 0.06, d = o.dur ?? 1.4;
+  for (const [m, k] of [[1, 1], [2.76, 0.45], [5.4, 0.2], [8.93, 0.08]])
+    if (f * m < 15000) auTone(f * m, d / Math.sqrt(m), { vol: v * k, pan: o.pan, delay: o.delay, wet: o.wet ?? 0.45, attack: 0.002 });
+}
+const PENTA = [1, 9 / 8, 5 / 4, 3 / 2, 5 / 3];
+const note = i => 523.25 * Math.pow(2, Math.floor(i / 5)) * PENTA[((i % 5) + 5) % 5];
+const scrPan = c => Math.max(-0.9, Math.min(0.9, c / Math.max(1, cols) * 2 - 1));
+const rnd01 = () => Math.random();
+const SFX = {
+  grow() {                       // magic whoosh while the tree rises
+    auNoise(4.8, { f1: 180, f2: 2600, q: 1.2, vol: 0.09, attack: 1.6, wet: 0.5 });
+    auTone(98, 4.8, { type: 'triangle', f2: 196, vol: 0.05, attack: 1.2, wet: 0.5 });
+    auTone(147, 4.8, { type: 'triangle', f2: 294, vol: 0.035, attack: 1.5, wet: 0.5 });
+  },
+  growSpark(u) { auBell(note(Math.floor(u * 11) - 3), { vol: 0.025, dur: 0.8, pan: (rnd01() - 0.5) * 0.8 }); },
+  starPop() { auTone(380, 0.3, { f2: 900, glide: 0.08, vol: 0.12, type: 'triangle' }); auBell(note(10), { vol: 0.04 }); },
+  garland() { for (let k = 0; k < 14; k++) auTone(note(k - 2), 1.2, { type: 'triangle', vol: 0.045, delay: k * 0.2, pan: Math.sin(k * 0.9) * 0.6, wet: 0.5 }); },
+  bauble(pan) { auBell(note(5 + ((rnd01() * 8) | 0)), { vol: 0.045, dur: 1.2, pan }); },
+  bulb(pan) { auTone(1800 + rnd01() * 1400, 0.09, { vol: 0.025, pan, wet: 0.2 }); },
+  thud(pan, v = 1) { auTone(130, 0.35, { f2: 45, vol: 0.28 * v, pan, wet: 0.15 }); auNoise(0.18, { ft: 'lowpass', f1: 900, f2: 200, vol: 0.12 * v, pan, wet: 0.1 }); },
+  starLight() {
+    [0, 2, 4, 5, 7].forEach((k, j) => auBell(note(k), { vol: 0.06, dur: 3.5, delay: j * 0.07, pan: (j - 2) * 0.25 }));
+    auNoise(2.5, { ft: 'highpass', f1: 6000, vol: 0.03, attack: 0.05, wet: 0.7 });
+  },
+  jingle(pan, v) {               // sleigh bells
+    for (let k = 0; k < 3; k++) {
+      const f = 2400 + rnd01() * 2600, d = rnd01() * 0.035;
+      auTone(f, 0.16, { vol: 0.03 * v, pan, delay: d, wet: 0.25 });
+      auTone(f * 1.48, 0.1, { vol: 0.015 * v, pan, delay: d, wet: 0.25 });
+    }
+    auNoise(0.06, { ft: 'highpass', f1: 7000, vol: 0.02 * v, pan, wet: 0.2 });
+  },
+  twinkle(pan) { auBell(note(8 + ((rnd01() * 7) | 0)), { vol: 0.02, dur: 1.6, pan }); },
+  meteor(pan) { auNoise(0.9, { f1: 5000, f2: 900, q: 2, vol: 0.035, pan, attack: 0.15, wet: 0.6 }); },
+  launch(dur, pan) {             // rocket whistle + hiss
+    auTone(700, dur, { f2: 2000, vol: 0.025, pan, attack: 0.05, wet: 0.35 });
+    auNoise(dur * 0.8, { f1: 2500, f2: 5000, q: 0.8, vol: 0.05, pan, attack: 0.02 });
+  },
+  bang(pan, big) {
+    auNoise(big ? 1.4 : 0.9, { ft: 'lowpass', f1: 2200, f2: 120, vol: big ? 0.5 : 0.35, pan, attack: 0.003, wet: 0.6 });
+    auTone(90, 0.6, { f2: 35, vol: big ? 0.4 : 0.28, pan, wet: 0.3 });
+  },
+  crackle(pan, delay, n = 34) {
+    for (let k = 0; k < n; k++) auNoise(0.02 + rnd01() * 0.03, { ft: 'highpass', f1: 2500 + rnd01() * 3000, vol: 0.04 + rnd01() * 0.06,
+      pan: pan + (rnd01() - 0.5) * 0.4, delay: delay + rnd01() * 0.9, wet: 0.4 });
+  },
+};
+
+// ---- timeline: fire each sound when the animation reaches it ----
+let lastWriteCyc = -1, nextJingle = 0, nextTwinkle = 0, nextGrowSpark = 0;
+function timeline(t0, t1) {
+  if (t1 <= t0) return;
+  const hit = t => t0 < t && t1 >= t;
+  const rotX = (x, z) => x * Math.cos(angle) + z * Math.sin(angle);
+  if (hit(0.3)) SFX.grow();
+  if (t1 > 0.3 && t1 < 5 && t1 >= nextGrowSpark) { nextGrowSpark = t1 + 0.16; SFX.growSpark(clamp01((t1 - 0.3) / 4.7)); }
+  if (hit(4.8)) SFX.starPop();
+  if (hit(5.3)) SFX.garland();
+  for (const B of baubles) if (hit(B.on) && auThrottle('bauble', 0.07)) SFX.bauble(rotX(B.x, B.z) * 0.4);
+  for (const b of bulbs) if (hit(b.on) && auThrottle('bulb', 0.05)) SFX.bulb(rotX(b.x, b.z) * 0.4);
+  GIFTS.forEach((G, g) => {
+    const t = 10 + g * 0.55, pan = rotX(G.x, G.z) * 0.35;
+    if (hit(t + 0.7 / 2.75)) SFX.thud(pan, 1);          // first landing, then two small bounces
+    if (hit(t + 0.7 * 2 / 2.75)) SFX.thud(pan, 0.3);
+    if (hit(t + 0.7 * 2.5 / 2.75)) SFX.thud(pan, 0.12);
+  });
+  if (hit(12.2)) SFX.starLight();
+  // Santa: sleigh bells + sparkle while writing, then the firework show once the greeting is complete
+  if (t1 > SL_START) {
+    const ph = t1 - SL_START, cyc = Math.floor(ph / SL_PERIOD), tin = ph % SL_PERIOD;
+    if (tin < SL_DUR) {
+      const pp = tin / SL_DUR, pan = SL_BACK_C > -900 ? scrPan(SL_BACK_C) : 0, v = 0.25 + 0.75 * Math.sin(pp * Math.PI);
+      if (t1 >= nextJingle) { nextJingle = t1 + (Math.floor(t1 * 8) % 4 === 3 ? 0.24 : 0.12); SFX.jingle(pan, v); }
+      if (t1 >= nextTwinkle) { nextTwinkle = t1 + 0.22 + rnd01() * 0.2; SFX.twinkle(pan); }
+    } else if (cyc > lastWriteCyc) { lastWriteCyc = cyc; fireworkShow(); }
+  }
+}
+
+// ================= sound unlock, sound button, QR code =================
+// The show starts straight away. Phones only allow sound after the first touch,
+// so the first tap anywhere (which also launches a firework) switches the sound on.
+const qrBox = document.getElementById('qr');
+function unlockAudio() {
+  if (!AU.on) return;
+  auInit();
+  if (AU.ctx && AU.ctx.state !== 'running') AU.ctx.resume().then(updSndBtn, () => {});
+}
+for (const ev of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) addEventListener(ev, unlockAudio, { capture: true, passive: true });
+document.getElementById('snd').addEventListener('click', () => {
+  if (AU.on && (!AU.ctx || AU.ctx.state !== 'running')) { unlockAudio(); return; }   // first tap on the button = turn sound on
+  setSound(!AU.on);
+});
+if (AU.on) auInit();   // desktop browsers may allow sound right away
+setSound(AU.on);
+document.addEventListener('visibilitychange', () => {
+  if (!AU.ctx) return;
+  if (document.hidden) AU.ctx.suspend(); else if (started) AU.ctx.resume();
+});
+
+// QR code of this page's link (made in the browser with qrcode-generator, MIT licence, loaded only when needed)
+const QR_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
+const QR_SRI = 'sha384-mZT2gIty7ZDdOGkxfP6joZcYdMW1Jvj9dRlfpTmaJAKKXTqzygtB22k7FLe+KZC1';
+let qrLoad = null;
+function loadQrLib() {
+  if (window.qrcode) return Promise.resolve();
+  return qrLoad || (qrLoad = new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    sc.src = QR_LIB; sc.integrity = QR_SRI; sc.crossOrigin = 'anonymous';
+    sc.onload = res; sc.onerror = () => { qrLoad = null; rej(); };
+    document.head.appendChild(sc);
+  }));
+}
+async function showQR() {
+  const url = location.href, warn = document.getElementById('qrWarn');
+  document.getElementById('qrUrl').textContent = url;
+  warn.textContent = /^(localhost|127\.|0\.0\.0\.0|\[::1\])/.test(location.hostname)
+    ? 'This is a localhost link, so phones cannot open it. Open the site from its network or public address, then show the QR again.' : '';
+  qrBox.hidden = false;
+  try { await loadQrLib(); } catch (e) { warn.textContent = 'Could not load the QR maker. Check the internet connection.'; return; }
+  const q = qrcode(0, 'M'); q.addData(url); q.make();
+  const n = q.getModuleCount(), quiet = 4, px = Math.max(3, Math.floor(Math.min(260, innerWidth * 0.7) / (n + quiet * 2)));
+  const qc = document.getElementById('qrc'), x = qc.getContext('2d');
+  qc.width = qc.height = (n + quiet * 2) * px;
+  x.fillStyle = '#fff'; x.fillRect(0, 0, qc.width, qc.height); x.fillStyle = '#000';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) x.fillRect((c + quiet) * px, (r + quiet) * px, px, px);
+}
+
+document.getElementById('qrClose').addEventListener('click', () => { qrBox.hidden = true; });
+qrBox.addEventListener('click', e => { if (e.target === qrBox) qrBox.hidden = true; });
+document.getElementById('qrCopy').addEventListener('click', e => {
+  const b = e.currentTarget;
+  (navigator.clipboard ? navigator.clipboard.writeText(location.href) : Promise.reject()).then(() => { b.textContent = 'copied!'; }, () => { b.textContent = 'copy failed'; });
+  setTimeout(() => { b.textContent = 'copy link'; }, 1500);
+});
+
+// ================= input =================
+let downX = 0, downY = 0;
+cv.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; downX = e.clientX; downY = e.clientY; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  mX = e.clientX; mY = e.clientY; mouseIn = true;
+  if (!dragging) return;
+  const dx = e.clientX - lastX; lastX = e.clientX;
+  angle += dx * 0.01; vel = dx * 0.6;
+});
+cv.addEventListener('pointerleave', () => { mouseIn = false; });
+const stop = () => { dragging = false; };
+cv.addEventListener('pointerup', e => { if (Math.hypot(e.clientX - downX, e.clientY - downY) < 6) firework(e.clientX / cw, e.clientY / chh, { crackle: Math.random() < 0.5 }); stop(); }); cv.addEventListener('pointercancel', stop);
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === ' ') { paused = !paused; e.preventDefault(); }
+  else if (k === 'n') setSound(!AU.on);
+  else if (k === 'q') { qrBox.hidden ? showQR() : (qrBox.hidden = true); }
+  else if (k === 'r') { buildDecor(); T = 0; trail = []; sparks = []; meteors = []; nextMeteor = 4; SL_BACK_C = -999;
+    rockets = []; rocketQ = []; lastWriteCyc = -1; nextJingle = nextTwinkle = nextGrowSpark = 0; for (let i = 0; i < FL; i++) resetFlake(i, true); }
+  else if (k === 's') showSnow = !showSnow;
+  else if (k === 'l') presetIdx = (presetIdx + 1) % PRESETS.length;
+  else if (k === 'm') mouseLight = !mouseLight;
+  else if (k === 'b') bulbMode = (bulbMode + 1) % BULB_NAMES.length;
+  else if (k === '+' || k === '=') { fontAdj++; resize(); }
+  else if (k === '-' || k === '_') { fontAdj--; resize(); }
+});
+let rsT = 0;
+const reLayout = () => { clearTimeout(rsT); rsT = setTimeout(() => { if (innerWidth !== W || innerHeight !== H) resize(); }, 120); };
+addEventListener('resize', reLayout);
+addEventListener('orientationchange', reLayout);
+if (window.visualViewport) visualViewport.addEventListener('resize', reLayout);
+
+buildDecor();
+resize();
+requestAnimationFrame(t => { last = t; frame(t); });
+</script>
+</body>
+</html>
