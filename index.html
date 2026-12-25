@@ -770,8 +770,8 @@ function frame(now) {
   // ================= draw =================
   ctx.shadowBlur = 0;
   ctx.drawImage(bg, 0, 0, W, H);
-  if (PORTRAIT) {
-    // phones: fill the tree's cells with a dark body so the sky does not show through the shaded side
+  {
+    // all screens: fill the tree's cells with a dark body so the sky does not show through the shaded side
     // each cell is tinted with a dim copy of its own lit colour, so the body itself shows light and shade
     const body = new Map();
     for (let i = 0; i < textRow * cols; i++) {
